@@ -58,7 +58,7 @@ const state = {
   draggedPlaceId: null,
 };
 
-let map = null, markersLayer = null, searchTimer = null, toastTimer = null;
+let map = null, markersLayer = null, searchTimer = null, toastTimer = null, focusTimer = null;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false;
 const markerById = new Map();
 
@@ -246,7 +246,7 @@ function renderMap() {
       .join('');
 
     const popupHtml = `
-      <div class="popup-box">
+      <div class="popup-box" data-place-id="${esc(place.id)}">
         <div class="popup-title">${cat.icon} ${esc(place.name)}</div>
         <div class="popup-sub">${group ? `${stopNum ? `#${stopNum} · ` : ''}${esc(group.name)}` : 'Inbox'}${place.time ? ` · ${esc(place.time)}` : ''}${place.addedBy ? ` · ${esc(place.addedBy)}` : ''}</div>
         ${place.notes ? `<div class="popup-notes">${esc(place.notes)}</div>` : ''}
@@ -275,16 +275,7 @@ function renderMap() {
       .addTo(markersLayer);
 
     marker.on('click', () => { state.selectedPlaceId = place.id; highlightSelectedCard(); });
-    marker.on('popupopen', (e) => {
-      state.openPopupPlaceId = place.id;
-      const box = e.popup.getElement();
-      box?.querySelector('.popup-vote-toggle')?.addEventListener('click', () => box.querySelector('.popup-rating')?.classList.toggle('hidden'));
-      box?.querySelectorAll('.rate-zero-btn, .rate-star-btn').forEach((b) => b.addEventListener('click', () => setRating(place.id, +b.dataset.score)));
-      box?.querySelector('.popup-edit-btn')?.addEventListener('click', () => {
-        const target = state.trip.places.find((p) => p.id === place.id);
-        if (target) openPlaceModal(target);
-      });
-    });
+    marker.on('popupopen', () => { state.openPopupPlaceId = place.id; });
     marker.on('popupclose', () => { if (state.openPopupPlaceId === place.id) state.openPopupPlaceId = null; });
     markerById.set(place.id, marker);
   }
@@ -312,8 +303,11 @@ function focusPlaceOnMap(placeId) {
   state.selectedPlaceId = placeId;
   highlightSelectedCard();
   map.flyTo([place.lat, place.lng], Math.max(map.getZoom(), 14), { duration: 0.5 });
-  const marker = markerById.get(placeId);
-  if (marker) setTimeout(() => marker.openPopup(), 250);
+  clearTimeout(focusTimer);
+  focusTimer = setTimeout(() => {
+    const marker = markerById.get(placeId);
+    if (marker && !marker.isPopupOpen()) marker.openPopup();
+  }, 260);
 }
 
 // ---------- UI Rendering ----------
@@ -857,6 +851,26 @@ function wireEvents() {
     ex = ey = null;
     if (isMobile() ? dy < -50 && Math.abs(dx) < 60 : dx > 55 && Math.abs(dy) < 50) setSidebarCollapsed(false);
   }, { passive: true });
+
+  // Delegated popup actions (capture phase so Leaflet's Popup.disableClickPropagation cannot block it)
+  el.mapCanvas.addEventListener('click', (e) => {
+    const box = e.target.closest('.popup-box');
+    const placeId = box?.dataset.placeId;
+    if (!placeId) return;
+    if (e.target.closest('.popup-vote-toggle')) {
+      box.querySelector('.popup-rating')?.classList.toggle('hidden');
+      return;
+    }
+    const rateBtn = e.target.closest('.rate-zero-btn, .rate-star-btn');
+    if (rateBtn) {
+      setRating(placeId, +rateBtn.dataset.score);
+      return;
+    }
+    if (e.target.closest('.popup-edit-btn')) {
+      const target = state.trip.places.find((p) => p.id === placeId);
+      if (target) openPlaceModal(target);
+    }
+  }, true);
 
   // Delegated list & bar clicks
   el.groupTabs.addEventListener('click', (e) => {
