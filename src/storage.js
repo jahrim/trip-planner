@@ -1,0 +1,315 @@
+import { createEmptyTrip, GROUP_COLORS } from './sampleData.js';
+import { normalizeCurrency } from './expenses.js';
+
+const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
+const CONNECTION_KEY = 'trip_planner_connection_v1';
+const USER_NAMES_KEY = 'trip_planner_users_v1';
+const FIREBASE_CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
+const CONFIG_KEYS = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId', 'databaseURL'];
+
+const readStore = (key, fallback = null) => {
+  try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback; }
+  catch { return fallback; }
+};
+
+const writeStore = (key, val) => {
+  try { val == null ? localStorage.removeItem(key) : localStorage.setItem(key, JSON.stringify(val)); }
+  catch {}
+};
+
+function validateFirebaseConfig(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('Firebase config must be an object.');
+  if (!obj.apiKey || !obj.projectId) throw new Error('Firebase config must include "apiKey" and "projectId".');
+  const clean = {};
+  for (const k of CONFIG_KEYS) if (typeof obj[k] === 'string' && obj[k].trim()) clean[k] = obj[k].trim();
+  return clean;
+}
+
+export function parseFirebaseConfigText(rawText) {
+  const text = (rawText || '').trim();
+  if (!text) throw new Error('Please paste your Firebase config.');
+  const start = text.indexOf('{'), end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('Could not find a `{ ... }` configuration object.');
+  let body = text.slice(start, end + 1);
+  try { return validateFirebaseConfig(JSON.parse(body)); } catch {}
+  body = body
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+    .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, s) => JSON.stringify(s.replace(/\\'/g, "'")))
+    .replace(/([{,]\s*)([a-zA-Z_$][\w$]*)(\s*:)/g, '$1"$2"$3')
+    .replace(/,\s*([}\]])/g, '$1');
+  try { return validateFirebaseConfig(JSON.parse(body)); }
+  catch { throw new Error('Could not parse Firebase config. Paste the `{ apiKey: "...", projectId: "..." }` object.'); }
+}
+
+export const normalizeTripId = (raw) =>
+  (raw || 'my-trip').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'my-trip';
+
+function normalizeTripData(data) {
+  const base = createEmptyTrip();
+  if (!data || typeof data !== 'object') return base;
+  const rawGroups = Array.isArray(data.groups) ? data.groups : Array.isArray(data.days) ? data.days : null;
+  const groups = Array.isArray(rawGroups)
+    ? rawGroups.map((g, i) => ({
+        id: String(g.id || `group-${i + 1}`),
+        name: String(g.name || `Group ${i + 1}`),
+        color: g.color || GROUP_COLORS[i % GROUP_COLORS.length],
+      }))
+    : base.groups;
+
+  const places = Array.isArray(data.places)
+    ? data.places
+        .filter((p) => p && Number.isFinite(+p.lat) && Number.isFinite(+p.lng))
+        .map((p, i) => {
+          const gid = p.groupId !== undefined ? p.groupId : p.dayId;
+          const ratings = {};
+          if (p.ratings && typeof p.ratings === 'object' && !Array.isArray(p.ratings)) {
+            for (const [u, s] of Object.entries(p.ratings)) {
+              const n = Math.round(+s);
+              if (u && Number.isFinite(n) && n >= 0 && n <= 5) ratings[String(u)] = n;
+            }
+          } else if (Array.isArray(p.votes)) {
+            for (const u of p.votes) if (u) ratings[String(u)] = 5;
+          }
+          return {
+            id: String(p.id || `p-${Date.now()}-${i}`),
+            name: String(p.name || 'Untitled place'),
+            lat: +p.lat,
+            lng: +p.lng,
+            groupId: gid ? String(gid) : null,
+            order: Number.isFinite(+p.order) ? +p.order : i,
+            category: String(p.category || 'sight'),
+            notes: String(p.notes || ''),
+            time: String(p.time || ''),
+            sourceUrl: String(p.sourceUrl || ''),
+            addedBy: String(p.addedBy || ''),
+            ratings,
+          };
+        })
+    : [];
+
+  const expenses = Array.isArray(data.expenses)
+    ? data.expenses
+        .filter((e) => e && +e.amount > 0 && e.from && e.to)
+        .map((e, i) => ({
+          id: String(e.id || `e-${Date.now()}-${i}`),
+          from: String(e.from).trim().slice(0, 30),
+          to: String(e.to).trim().slice(0, 30),
+          amount: +e.amount,
+          currency: normalizeCurrency(e.currency),
+          note: String(e.note || ''),
+          placeId: e.placeId ? String(e.placeId) : null,
+          settled: Boolean(e.settled),
+          createdAt: Number(e.createdAt || Date.now()),
+        }))
+    : [];
+
+  return {
+    title: String(data.title || 'Trip'),
+    center: Number.isFinite(+data.center?.lat)
+      ? { lat: +data.center.lat, lng: +data.center.lng, zoom: Number(data.center.zoom || 12) }
+      : base.center,
+    groups,
+    places,
+    expenses,
+    updatedAt: Number(data.updatedAt || Date.now()),
+  };
+}
+
+function encodeSharePayload(payload) {
+  let bin = '';
+  for (const b of new TextEncoder().encode(JSON.stringify(payload))) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeSharePayload(encoded) {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+  return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+}
+
+export function buildInviteUrl(connection) {
+  const url = new URL(window.location.href);
+  url.hash = `connect=${encodeSharePayload({ provider: 'firebase', tripId: connection.tripId, config: connection.config })}`;
+  return url.toString();
+}
+
+export function readInviteFromHash() {
+  const match = (window.location.hash || '').match(/^#connect=([A-Za-z0-9_-]+)$/);
+  if (!match) return null;
+  try {
+    const p = decodeSharePayload(match[1]);
+    if (p?.provider === 'firebase' && p.config && p.tripId) {
+      return { provider: 'firebase', tripId: normalizeTripId(p.tripId), config: validateFirebaseConfig(p.config) };
+    }
+  } catch {}
+  return null;
+}
+
+export const getTripUserKey = (conn) =>
+  conn?.provider === 'firebase' && conn.tripId
+    ? `${conn.config?.projectId || 'firebase'}:${normalizeTripId(conn.tripId)}`
+    : 'local';
+
+const readUsersMap = () => {
+  const m = readStore(USER_NAMES_KEY, {});
+  return m && typeof m === 'object' && !Array.isArray(m) ? m : {};
+};
+
+export const hasSavedUserName = (tripKey = 'local') => Boolean((readUsersMap()[tripKey] || '').trim());
+export const getSavedUserName = (tripKey = 'local') => (readUsersMap()[tripKey] || '').trim() || 'User';
+
+export function saveUserName(name, tripKey = 'local') {
+  const clean = (name || 'User').trim().slice(0, 30) || 'User';
+  const map = readUsersMap();
+  map[tripKey] = clean;
+  writeStore(USER_NAMES_KEY, map);
+  return clean;
+}
+
+export function getSavedConnection() {
+  const p = readStore(CONNECTION_KEY);
+  return p?.provider === 'firebase' && p.config && p.tripId ? p : null;
+}
+
+export const saveConnection = (conn) => writeStore(CONNECTION_KEY, conn || null);
+export const clearLocalTrip = () => writeStore(LOCAL_TRIP_KEY, null);
+
+export class LocalStorageAdapter {
+  constructor() {
+    this._listeners = new Set();
+    this._onStorage = (e) => {
+      if (e.key === LOCAL_TRIP_KEY && e.newValue) {
+        try {
+          const trip = normalizeTripData(JSON.parse(e.newValue));
+          this._listeners.forEach((fn) => fn(trip));
+        } catch {}
+      }
+    };
+  }
+
+  async connect(onUpdate) {
+    this._listeners.add(onUpdate);
+    window.addEventListener('storage', this._onStorage);
+    const saved = readStore(LOCAL_TRIP_KEY);
+    const trip = saved ? normalizeTripData(saved) : createEmptyTrip();
+    if (!saved) writeStore(LOCAL_TRIP_KEY, trip);
+    onUpdate(trip);
+    return trip;
+  }
+
+  async save(trip) {
+    const next = { ...trip, updatedAt: Date.now() };
+    writeStore(LOCAL_TRIP_KEY, next);
+    return next;
+  }
+
+  async disconnect() {
+    window.removeEventListener('storage', this._onStorage);
+    this._listeners.clear();
+  }
+}
+
+export class FirebaseAdapter {
+  constructor(config, tripId) {
+    this.config = config;
+    this.tripId = normalizeTripId(tripId);
+    this._unsub = this._app = this._docRef = this._setDoc = this._deleteApp = null;
+  }
+
+  async connect(onUpdate) {
+    let appMod, fsMod;
+    try {
+      [appMod, fsMod] = await Promise.all([
+        import(`${FIREBASE_CDN}/firebase-app.js`),
+        import(`${FIREBASE_CDN}/firebase-firestore.js`),
+      ]);
+    } catch {
+      throw new Error('Could not load the Firebase SDK. Check your internet connection.');
+    }
+
+    this._app = appMod.initializeApp(this.config, `trip-planner-${Date.now()}`);
+    this._deleteApp = appMod.deleteApp;
+    this._docRef = fsMod.doc(fsMod.getFirestore(this._app), 'trips', this.tripId);
+    this._setDoc = fsMod.setDoc;
+
+    const snap = await fsMod.getDoc(this._docRef);
+    const trip = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
+    if (!snap.exists()) await fsMod.setDoc(this._docRef, trip);
+    onUpdate(trip);
+
+    this._unsub = fsMod.onSnapshot(
+      this._docRef,
+      (docSnap) => { if (docSnap.exists()) onUpdate(normalizeTripData(docSnap.data())); },
+      (err) => console.error('Firestore live sync error:', err)
+    );
+    return trip;
+  }
+
+  async save(trip) {
+    const next = { ...trip, updatedAt: Date.now() };
+    await this._setDoc(this._docRef, next);
+    return next;
+  }
+
+  async disconnect() {
+    this._unsub?.();
+    this._unsub = null;
+    if (this._app && this._deleteApp) {
+      try { await this._deleteApp(this._app); } catch {}
+      this._app = null;
+    }
+  }
+}
+
+export function tripToGeoJson(trip) {
+  return {
+    type: 'FeatureCollection',
+    name: trip.title,
+    features: trip.places.map((p) => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [p.lng, p.lat] },
+      properties: {
+        name: p.name,
+        category: p.category,
+        group: trip.groups.find((g) => g.id === p.groupId)?.name || 'Inbox',
+        time: p.time || '',
+        notes: p.notes || '',
+        sourceUrl: p.sourceUrl || '',
+      },
+    })),
+  };
+}
+
+export function parseImportedFile(rawText, addedBy = 'User') {
+  const parsed = JSON.parse(rawText);
+  if (parsed?.type === 'FeatureCollection' && Array.isArray(parsed.features)) {
+    const places = parsed.features
+      .filter((f) => {
+        if (f?.geometry?.type !== 'Point' || !Array.isArray(f.geometry.coordinates)) return false;
+        const [lng, lat] = f.geometry.coordinates.map(Number);
+        return Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+      })
+      .map((f, i) => {
+        const [lng, lat] = f.geometry.coordinates.map(Number);
+        const props = f.properties || {};
+        return {
+          id: `imp-${Date.now()}-${i}`,
+          name: String(props.name || props.Name || props.title || `Imported Place ${i + 1}`),
+          lat,
+          lng,
+          groupId: null,
+          order: i,
+          category: String(props.category || 'sight'),
+          notes: String(props.notes || props.description || props.Description || ''),
+          time: String(props.time || ''),
+          sourceUrl: String(props.sourceUrl || ''),
+          addedBy: String(addedBy || 'User'),
+          ratings: {},
+        };
+      });
+    if (!places.length) throw new Error('No valid Point features found in GeoJSON.');
+    return { kind: 'places', places };
+  }
+  if (parsed && Array.isArray(parsed.places)) return { kind: 'trip', trip: normalizeTripData(parsed) };
+  throw new Error('Unrecognized file format. Expected a Trip JSON backup or GeoJSON FeatureCollection.');
+}

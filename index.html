@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Trip Map</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <main class="workspace">
+        <aside id="sidebar" class="sidebar collapsed">
+          <div id="plan-view" class="panel-view">
+            <section class="add-panel">
+              <div class="smart-input-row">
+                <div class="input-wrap">
+                  <input id="smart-input" class="text-input input-with-clear" type="text" placeholder="Search or paste URL" aria-label="Search or paste URL" autocomplete="off" />
+                  <button id="btn-clear-search" class="input-clear-btn hidden" type="button" title="Clear" aria-label="Clear search">✕</button>
+                </div>
+                <button id="btn-smart-add" class="accent-btn" title="Add">Add</button>
+                <button id="btn-toggle-filters" class="filter-toggle-btn" type="button" title="Show filters" aria-label="Show filters" aria-pressed="false">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4h12M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  <span id="filter-active-dot" class="filter-active-dot hidden"></span>
+                </button>
+              </div>
+              <div id="search-results" class="search-dropdown hidden" role="listbox"></div>
+              <div id="smart-feedback" class="smart-feedback hidden"></div>
+            </section>
+
+            <div id="plan-filters" class="hidden">
+              <section class="groups-bar">
+                <div id="group-tabs" class="group-tabs" role="tablist"></div>
+                <button id="btn-add-group" class="add-group-btn" title="Add group">+ Group</button>
+              </section>
+              <section id="group-header" class="group-header hidden">
+                <div class="group-header-info">
+                  <button id="group-header-dot" class="group-dot group-dot-btn" type="button" title="Change group color" aria-label="Change group color"></button>
+                  <input id="group-name-input" class="group-name-input" type="text" aria-label="Group name" title="Rename group" />
+                </div>
+                <div class="group-header-meta">
+                  <a id="btn-group-maps" class="mini-btn hidden" href="#" target="_blank" rel="noopener" title="Open group route in Google Maps">↗ Maps</a>
+                  <span class="group-header-sep" aria-hidden="true"></span>
+                  <button id="btn-delete-group" class="danger-link" title="Remove group">Remove</button>
+                </div>
+              </section>
+              <section id="category-bar" class="category-bar"></section>
+            </div>
+
+            <section id="places-list" class="places-list" aria-live="polite"></section>
+          </div>
+
+          <div id="expenses-view" class="panel-view hidden">
+            <section class="expenses-topbar">
+              <h2 class="expenses-title">Expenses</h2>
+              <div class="expenses-topbar-actions">
+                <select id="expense-sort" class="ghost-btn sort-select" aria-label="Sort expenses" title="Sort by">
+                  <option value="insertion">⇅ Insertion</option>
+                  <option value="relevance">⇅ Relevance</option>
+                </select>
+                <button id="btn-add-expense" class="primary-btn" type="button">+ Add</button>
+              </div>
+            </section>
+            <div class="expenses-scroll">
+              <section id="expenses-summary" class="expenses-summary"></section>
+              <section id="expenses-list" class="expenses-list" aria-live="polite"></section>
+            </div>
+          </div>
+        </aside>
+
+        <section class="map-stage">
+          <button id="btn-drawer-handle" class="drawer-handle" title="Show planner (B) · Drag to resize" aria-label="Show planner" aria-expanded="false">
+            <span id="drawer-handle-icon" class="drawer-handle-icon">›</span>
+          </button>
+
+          <div id="map" class="map-canvas"></div>
+
+          <div class="map-toolbar">
+            <button id="btn-drop-pin" class="map-chip" title="Drop a pin on the map">📍 Pin</button>
+            <button id="btn-fit-bounds" class="map-chip" title="Fit pins">⤢ Fit</button>
+            <div class="menu-anchor">
+              <button id="btn-settings-menu" class="map-chip menu-trigger" type="button" title="Menu" aria-label="Menu" aria-expanded="false">
+                <span id="menu-connected-dot" class="status-dot hidden"></span>
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+              </button>
+              <div id="settings-popover" class="settings-popover hidden" role="menu">
+                <div class="popover-segment" role="tablist">
+                  <button id="tab-plan" class="segment-btn active" type="button" role="tab" aria-selected="true">🗺️ Plan</button>
+                  <button id="tab-expenses" class="segment-btn" type="button" role="tab" aria-selected="false">💴 Expenses</button>
+                </div>
+                <div class="popover-divider"></div>
+                <button id="btn-user" class="popover-item" type="button" role="menuitem">
+                  <span class="popover-item-icon" aria-hidden="true">👤</span>
+                  <span id="user-name-label" class="popover-item-text">User</span>
+                </button>
+                <button id="btn-connect-db" class="popover-item" type="button" role="menuitem">
+                  <span id="connect-dot" class="status-dot hidden"></span>
+                  <span id="connect-icon" class="popover-item-icon" aria-hidden="true">☁️</span>
+                  <span id="connect-label" class="popover-item-text">Connect</span>
+                </button>
+                <button id="btn-backup" class="popover-item" type="button" role="menuitem">
+                  <span class="popover-item-icon" aria-hidden="true">💾</span>
+                  <span class="popover-item-text">Backup</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div id="drop-pin-banner" class="drop-pin-banner hidden">
+            Click map to place pin · <button id="btn-cancel-drop" class="banner-link">Cancel</button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="place-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="place-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="place-modal-title">Add place</h2>
+          <button class="icon-btn" data-close="place-modal" aria-label="Close">✕</button>
+        </div>
+        <form id="place-form" class="modal-body">
+          <input type="hidden" id="place-id" />
+          <div class="field">
+            <label for="place-name">Name *</label>
+            <input id="place-name" class="text-input" type="text" required placeholder="Sensō-ji Temple" />
+          </div>
+          <div class="field-row">
+            <div class="field"><label for="place-group">Group</label><select id="place-group" class="text-input"></select></div>
+            <div class="field"><label for="place-category">Type</label><select id="place-category" class="text-input"></select></div>
+            <div class="field field-sm"><label for="place-time">Time</label><input id="place-time" class="text-input" type="text" placeholder="09:30" /></div>
+          </div>
+          <div class="field-row">
+            <div class="field"><label for="place-lat">Lat *</label><input id="place-lat" class="text-input" type="number" step="any" required /></div>
+            <div class="field"><label for="place-lng">Lng *</label><input id="place-lng" class="text-input" type="number" step="any" required /></div>
+          </div>
+          <div class="field">
+            <label for="place-url">URL</label>
+            <input id="place-url" class="text-input" type="url" placeholder="https://www.google.com/maps/..." />
+          </div>
+          <div class="field">
+            <label for="place-notes">Notes</label>
+            <textarea id="place-notes" class="text-input textarea" rows="3" placeholder="Hours, tickets, food…"></textarea>
+          </div>
+          <div class="modal-footer">
+            <button type="button" id="btn-delete-place" class="danger-btn hidden">Delete</button>
+            <div class="spacer"></div>
+            <button type="button" class="ghost-btn" data-close="place-modal">Cancel</button>
+            <button type="submit" class="primary-btn">Save</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="expense-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="expense-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="expense-modal-title">Add expense</h2>
+          <button class="icon-btn" data-close="expense-modal" aria-label="Close">✕</button>
+        </div>
+        <form id="expense-form" class="modal-body">
+          <input type="hidden" id="expense-id" />
+          <div class="field-row">
+            <div class="field"><label for="expense-from">Who owes *</label><input id="expense-from" class="text-input" type="text" maxlength="30" required placeholder="e.g. Alex" autocomplete="off" /></div>
+            <div class="field"><label for="expense-to">Owes whom *</label><input id="expense-to" class="text-input" type="text" maxlength="30" required placeholder="e.g. Sam" autocomplete="off" /></div>
+          </div>
+          <div id="expense-people-chips" class="people-chips hidden"></div>
+          <div class="field-row">
+            <div class="field"><label for="expense-amount">Amount *</label><input id="expense-amount" class="text-input" type="number" step="any" min="0.01" required placeholder="2500" /></div>
+            <div class="field field-sm">
+              <label for="expense-currency">Currency *</label>
+              <select id="expense-currency" class="text-input mono">
+                <option value="JPY">JPY ¥</option><option value="CHF">CHF</option><option value="EUR">EUR €</option>
+                <option value="USD">USD $</option><option value="GBP">GBP £</option><option value="AUD">AUD</option>
+                <option value="CAD">CAD</option><option value="KRW">KRW ₩</option><option value="OTHER">Other…</option>
+              </select>
+            </div>
+            <div id="expense-currency-custom-wrap" class="field field-sm hidden">
+              <label for="expense-currency-custom">Code *</label>
+              <input id="expense-currency-custom" class="text-input mono" type="text" maxlength="4" placeholder="SGD" autocomplete="off" />
+            </div>
+          </div>
+          <div class="field"><label for="expense-place">Place</label><select id="expense-place" class="text-input"></select></div>
+          <div class="field"><label for="expense-note">Note</label><input id="expense-note" class="text-input" type="text" placeholder="Ticket, dinner, train…" /></div>
+          <div id="expense-error" class="form-error hidden"></div>
+          <div class="modal-footer">
+            <button type="button" id="btn-delete-expense" class="danger-btn hidden">Delete</button>
+            <div class="spacer"></div>
+            <button type="button" class="ghost-btn" data-close="expense-modal">Cancel</button>
+            <button type="submit" class="primary-btn">Save</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="db-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="db-modal-title">
+      <div class="modal-card modal-wide">
+        <div class="modal-header">
+          <h2 id="db-modal-title">Connect Database</h2>
+          <button class="icon-btn" data-close="db-modal" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <section id="db-connected-view" class="hidden">
+            <div class="connected-status">
+              <span class="status-dot"></span><span>Connected</span>
+              <span id="connected-meta" class="connected-sub"></span>
+            </div>
+            <div class="connected-controls">
+              <button id="btn-generate-share" class="primary-btn" type="button">Share Link</button>
+              <button id="btn-disconnect-db" class="ghost-btn" type="button">Disconnect</button>
+              <button id="btn-clear-db" class="danger-btn-outline" type="button">Clear</button>
+            </div>
+            <div id="share-link-box" class="share-link-box hidden">
+              <div class="copy-row">
+                <input id="invite-link-input" class="text-input mono" type="text" readonly />
+                <button id="btn-copy-invite" class="primary-btn" type="button">Copy</button>
+              </div>
+            </div>
+            <form id="clear-db-form" class="clear-db-box hidden">
+              <label for="clear-db-input" class="clear-db-label">Type <code id="clear-db-target"></code> to clear this trip in the database:</label>
+              <div class="copy-row">
+                <input id="clear-db-input" class="text-input mono" type="text" autocomplete="off" />
+                <button id="btn-confirm-clear-db" class="danger-btn" type="submit" disabled>Clear</button>
+                <button id="btn-cancel-clear-db" class="ghost-btn" type="button">Cancel</button>
+              </div>
+            </form>
+          </section>
+
+          <section id="db-connect-view">
+            <p class="section-desc">Connect to a Firebase database for collaborative live sharing.</p>
+            <form id="firebase-form" class="firebase-form">
+              <div class="field">
+                <label for="fb-trip-id">Trip Name</label>
+                <div class="copy-row">
+                  <input id="fb-trip-id" class="text-input mono" type="text" placeholder="my-trip-a8k3m9" required />
+                  <button id="btn-random-trip-id" class="ghost-btn" type="button" title="Append random private suffix">🎲</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="fb-config">Firebase Config</label>
+                <textarea id="fb-config" class="text-input textarea mono" rows="5" placeholder='{ "apiKey": "...", "projectId": "..." }' required></textarea>
+              </div>
+              <div id="fb-error" class="form-error hidden"></div>
+              <div class="form-actions"><button id="btn-fb-connect" type="submit" class="primary-btn">Connect</button></div>
+            </form>
+            <details class="setup-guide">
+              <summary>Firebase setup guide</summary>
+              <ol>
+                <li>Create a project at <a href="https://console.firebase.google.com/" target="_blank" rel="noopener">console.firebase.google.com</a>.</li>
+                <li>Enable <strong>Firestore Database</strong> with the rule below.</li>
+                <li>Add a <strong>Web App (&lt;/&gt;)</strong> in Project Settings and paste <code>firebaseConfig</code> above.</li>
+              </ol>
+              <pre class="code-block">rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /trips/{tripId} {
+      allow get, create, update: if true;
+      allow list, delete: if false;
+    }
+  }
+}</pre>
+            </details>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="backup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backup-modal-title">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2 id="backup-modal-title">Backup</h2>
+          <button class="icon-btn" data-close="backup-modal" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="backup-grid">
+            <button id="btn-export-json" class="ghost-btn" type="button">⬇ JSON</button>
+            <button id="btn-export-geojson" class="ghost-btn" type="button">⬇ GeoJSON</button>
+            <label class="ghost-btn file-btn">⬆ Import<input id="input-import-file" type="file" accept=".json,.geojson" hidden /></label>
+            <button id="btn-clear-trip" class="danger-btn-outline" type="button" title="Clear locally saved trip in this browser">🗑 Clear local</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="user-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2 id="user-modal-title">What’s your name?</h2>
+          <button id="btn-user-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+        <form id="user-form" class="modal-body">
+          <div class="field">
+            <input id="user-name-input" class="text-input" type="text" maxlength="30" placeholder="e.g. Alex" aria-label="Your name" autocomplete="name" />
+          </div>
+          <div class="modal-footer">
+            <div class="spacer"></div>
+            <button type="button" id="btn-user-cancel" class="ghost-btn">Skip</button>
+            <button type="submit" id="btn-user-save" class="primary-btn">Continue</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <script type="module" src="./src/app.js"></script>
+  </body>
+</html>
