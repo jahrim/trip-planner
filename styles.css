@@ -12,7 +12,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; }
+html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; }
 button, .file-btn { font-family: inherit; cursor: pointer; }
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; }
@@ -20,8 +20,8 @@ button, .file-btn { font-family: inherit; cursor: pointer; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); }
 
 /* Shell & Panels */
-.app-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-.workspace { flex: 1; display: flex; min-height: 0; position: relative; --sheet-h: min(56vh, calc(100% - 76px)); }
+.app-shell { position: fixed; inset: 0; display: flex; flex-direction: column; overflow: hidden; }
+.workspace { flex: 1; display: flex; min-height: 0; position: relative; --sheet-h: min(56%, calc(100% - 76px)); }
 .panel-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 
 .sidebar {
@@ -326,27 +326,31 @@ select.text-input { height: 36px; text-overflow: ellipsis; }
 .setup-guide summary { font-weight: 600; cursor: pointer; color: var(--text); }
 .setup-guide ol { margin: 10px 0 10px 18px; padding: 0; display: flex; flex-direction: column; gap: 6px; line-height: 1.45; }
 .code-block { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 6px; overflow-x: auto; font-size: 11.5px; margin: 0; }
-.toast { position: fixed; bottom: 22px; right: 22px; z-index: 1200; background: var(--text); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 500; box-shadow: var(--shadow-lg); }
+.toast { position: fixed; bottom: calc(22px + env(safe-area-inset-bottom, 0px)); right: 22px; z-index: 1200; background: var(--text); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 500; box-shadow: var(--shadow-lg); }
 
 /* Mobile Bottom Sheet */
 @media (max-width: 820px) {
   .add-panel, .expenses-topbar { border-radius: 16px 16px 0 0; }
   .sidebar {
     position: absolute; left: 0; right: 0; bottom: 0; top: auto; width: 100%; height: var(--sheet-h); margin-left: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     border-right: none; border-top: 1px solid var(--border); border-radius: 16px 16px 0 0;
     box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.16); transform: translateY(0); transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .sidebar.collapsed { margin-left: 0; transform: translateY(100%); }
   .drawer-handle {
-    left: 50%; top: auto; bottom: 0; transform: translateX(-50%); width: 64px; height: 24px;
-    border: 1px solid var(--border-strong); border-bottom: none; border-radius: 10px 10px 0 0;
-    box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.12); cursor: ns-resize;
+    left: 50%; top: auto; bottom: calc(52px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
+    width: 76px; height: 36px; border: 1.5px solid var(--border-strong); border-radius: 999px;
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.22); cursor: ns-resize;
     transition: bottom 0.24s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s, color 0.15s, border-color 0.15s;
   }
-  .drawer-handle:hover, .drawer-handle.dragging { width: 64px; }
+  .drawer-handle:hover, .drawer-handle.dragging { width: 76px; }
   body.resizing-sidebar, body.resizing-sidebar * { cursor: ns-resize !important; }
   .drawer-handle-icon { transform: rotate(-90deg); }
-  .sidebar:not(.collapsed) + .map-stage .drawer-handle { left: 50%; bottom: var(--sheet-h); }
+  .sidebar:not(.collapsed) + .map-stage .drawer-handle {
+    left: 50%; bottom: var(--sheet-h); width: 64px; height: 24px;
+    border-width: 1px; border-bottom: none; border-radius: 10px 10px 0 0; box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.12);
+  }
   .drop-pin-banner { bottom: auto; top: 62px; }
   .field-row { flex-direction: column; }
   .field-sm { max-width: none; }

@@ -816,11 +816,13 @@ function attachPanelResizeDrag(handleEl, onClick) {
 function wireEvents() {
   attachPanelResizeDrag(el.btnDrawerHandle, () => setSidebarCollapsed(!state.sidebarCollapsed));
 
-  window.addEventListener('resize', () => {
+  const onViewportResize = () => {
     if (Number.isFinite(state.sidebarWidth)) applySidebarWidth(state.sidebarWidth);
     if (Number.isFinite(state.sheetHeight)) applySheetHeight(state.sheetHeight);
     map?.invalidateSize({ animate: false, pan: false });
-  });
+  };
+  window.addEventListener('resize', onViewportResize);
+  window.visualViewport?.addEventListener('resize', onViewportResize);
 
   // Swipe gestures on sidebar & collapsed map edge
   let tx = null, ty = null, tScroll = null;
