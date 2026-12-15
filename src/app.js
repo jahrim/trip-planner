@@ -252,7 +252,7 @@ function renderMap() {
         ${place.notes ? `<div class="popup-notes">${esc(place.notes)}</div>` : ''}
         <div class="popup-actions">
           <button class="mini-btn popup-vote-toggle" type="button" title="${esc(stats.tooltip)}">${stats.count ? `★ ${stats.formatted}` : '★ Vote'}</button>
-          <a class="mini-btn" href="${esc(buildGoogleMapsLink(place))}" target="_blank" rel="noopener">↗ Maps</a>
+          <a class="mini-btn" href="${esc(buildGoogleMapsLink(place))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
           <button class="mini-btn popup-edit-btn" type="button">✎ Edit</button>
         </div>
         <div class="popup-rating hidden">
@@ -1255,7 +1255,11 @@ async function boot() {
 
   const invite = readInviteFromHash();
   if (invite) {
-    try { await connectFirebase(invite.config, invite.tripId); return showToast(`Joined shared trip "${invite.tripId}"`); }
+    try {
+      await connectFirebase(invite.config, invite.tripId);
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      return showToast(`Joined shared trip "${invite.tripId}"`);
+    }
     catch (err) { console.error('Invite link connect failed:', err); showToast('Could not connect via invite link — opened Local Mode'); }
   }
   const saved = getSavedConnection();

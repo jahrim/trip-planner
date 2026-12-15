@@ -52,7 +52,7 @@ function normalizeTripData(data) {
     ? rawGroups.map((g, i) => ({
         id: String(g.id || `group-${i + 1}`),
         name: String(g.name || `Group ${i + 1}`),
-        color: g.color || GROUP_COLORS[i % GROUP_COLORS.length],
+        color: /^#[0-9a-fA-F]{6}$/.test(g.color) ? g.color : GROUP_COLORS[i % GROUP_COLORS.length],
       }))
     : base.groups;
 
