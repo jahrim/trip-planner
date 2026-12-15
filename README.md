@@ -1,4 +1,4 @@
-# Trip Map
+# Trip Planner
 
 A zero-build static web app for collaborative trip planning and multi-currency 
 expense tracking on OpenStreetMap, with bring-your-own **Firebase Firestore** 
