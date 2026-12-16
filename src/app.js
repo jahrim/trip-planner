@@ -9,6 +9,10 @@ import {
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
 } from './storage.js';
+import {
+  getSavedAiConfig, saveAiConfig, fetchAvailableModels,
+  suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
+} from './ai.js';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -51,6 +55,12 @@ const state = {
   searchFilter: '',
   selectedPlaceId: null,
   dropPinMode: false,
+  aiConfig: getSavedAiConfig(),
+  aiExploreMode: false,
+  aiCandidates: [],
+  aiClusterReview: null,
+  aiFocusedClusterId: null,
+  aiOrderReview: null,
   sidebarCollapsed: true,
   sidebarWidth: null,
   sheetHeight: null,
@@ -59,9 +69,10 @@ const state = {
 };
 
 let map = null, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null;
-let searchSeq = 0, placeModalToken = 0;
-let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false;
+let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0;
+let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
 const markerById = new Map();
+const candidateMarkerById = new Map();
 
 function showToast(msg, ms = 2800) {
   el.toast.textContent = msg;
@@ -192,10 +203,17 @@ async function initMap() {
     attributionControl: { compact: true },
   });
   map.touchZoomRotate.disableRotation();
+  map.on('load', renderAiPreviewRoutes);
 
   map.on('click', (e) => {
     clearTimeout(focusTimer);
-    if (!state.dropPinMode || e.originalEvent?.target?.closest('.custom-pin-wrap, .maplibregl-popup, .maplibregl-ctrl')) return;
+    if (e.originalEvent?.target?.closest('.custom-pin-wrap, .maplibregl-popup, .maplibregl-ctrl')) return;
+    if (state.aiExploreMode) {
+      setAiExploreMode(false);
+      openNearbyPrompt({ lat: e.lngLat.lat, lng: e.lngLat.lng });
+      return;
+    }
+    if (!state.dropPinMode) return;
     setDropPinMode(false);
     openAddAtCoords(e.lngLat.lat, e.lngLat.lng);
   });
@@ -205,12 +223,27 @@ async function initMap() {
   });
 }
 
-function setDropPinMode(on) {
-  state.dropPinMode = on;
-  el.btnDropPin.classList.toggle('drop-active', on);
-  el.dropPinBanner.classList.toggle('hidden', !on);
-  el.mapCanvas.classList.toggle('crosshair', on);
+function updateCandidatesBanner() {
+  const n = state.aiCandidates.length;
+  const show = n > 0 && !state.dropPinMode && !state.aiExploreMode;
+  el.aiCandidatesBanner.classList.toggle('hidden', !show);
+  if (show) el.aiCandidatesText.textContent = `✨ ${n} suggestion${n === 1 ? '' : 's'} — click pins to review`;
 }
+
+function setMapMode(kind, on) {
+  const isDrop = kind === 'drop';
+  if (on) {
+    if (isDrop && state.aiExploreMode) setMapMode('explore', false);
+    if (!isDrop && state.dropPinMode) setMapMode('drop', false);
+  }
+  state[isDrop ? 'dropPinMode' : 'aiExploreMode'] = on;
+  (isDrop ? el.btnDropPin : el.btnAiExplore).classList.toggle('drop-active', on);
+  (isDrop ? el.dropPinBanner : el.aiExploreBanner).classList.toggle('hidden', !on);
+  el.mapCanvas.classList.toggle('crosshair', state.dropPinMode || state.aiExploreMode);
+  updateCandidatesBanner();
+}
+const setDropPinMode = (on) => setMapMode('drop', on);
+const setAiExploreMode = (on) => setMapMode('explore', on);
 
 const getMapBias = () => (map && map.getZoom() >= 6 ? map.getCenter() : null);
 
@@ -279,92 +312,164 @@ function getRatingStats(place) {
 }
 
 function closeOtherPopups(keepId = null) {
-  for (const [id, entry] of markerById) {
-    if (id !== keepId && entry.popup.isOpen()) entry.popup.remove();
+  for (const store of [markerById, candidateMarkerById]) {
+    for (const [id, entry] of store) if (id !== keepId && entry.popup.isOpen()) entry.popup.remove();
+  }
+}
+
+function addMapPin(store, id, lngLat, { cls, color, icon, badge, zIndex, popupHtml, onClick }) {
+  const pinEl = document.createElement('div');
+  pinEl.className = cls;
+  pinEl.innerHTML = `<div class="custom-pin" style="background:${color}"><span class="custom-pin-inner">${esc(icon)}</span></div>${badge ? `<span class="custom-pin-num">${esc(badge)}</span>` : ''}`;
+  const popup = new maplibregl.Popup({ offset: [0, -34], maxWidth: '280px', focusAfterOpen: false }).setHTML(popupHtml);
+  popup.on('open', () => { state.openPopupPlaceId = id; });
+  popup.on('close', () => { if (state.openPopupPlaceId === id) state.openPopupPlaceId = null; });
+  const marker = new maplibregl.Marker({ element: pinEl, anchor: 'bottom' }).setLngLat(lngLat).setPopup(popup).addTo(map);
+  if (zIndex) marker.getElement().style.zIndex = zIndex;
+  pinEl.addEventListener('click', onClick);
+  store.set(id, { marker, popup });
+}
+
+function renderAiPreviewRoutes() {
+  if (!map || !map.isStyleLoaded()) return;
+  const features = [];
+  const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+  const pushLine = (pts, color, opacity) => {
+    if (pts.length >= 2) features.push({ type: 'Feature', properties: { color, opacity }, geometry: { type: 'LineString', coordinates: pts.map((p) => [p.lng, p.lat]) } });
+  };
+
+  if (state.aiClusterReview?.length) {
+    for (const c of state.aiClusterReview) {
+      const pts = [...(c.targetGroupId ? getPlacesForGroup(c.targetGroupId) : []), ...c.placeIds.map((id) => placeById.get(id)).filter(Boolean)];
+      pushLine(pts, c.color, !state.aiFocusedClusterId || state.aiFocusedClusterId === c.id ? 0.85 : 0.2);
+    }
+  } else if (state.aiOrderReview) {
+    const group = state.trip.groups.find((g) => g.id === state.aiOrderReview.groupId);
+    if (group) pushLine(state.aiOrderReview.orderedIds.map((id) => placeById.get(id)).filter(Boolean), group.color, 0.9);
+  }
+
+  const data = { type: 'FeatureCollection', features };
+  const src = map.getSource('ai-preview-routes');
+  if (src) src.setData(data);
+  else if (features.length) {
+    map.addSource('ai-preview-routes', { type: 'geojson', data });
+    map.addLayer({
+      id: 'ai-preview-routes-line', type: 'line', source: 'ai-preview-routes',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': ['get', 'color'], 'line-opacity': ['get', 'opacity'], 'line-width': 3.5, 'line-dasharray': [2, 2] },
+    });
   }
 }
 
 function renderMap() {
   if (!map) return;
   const reopenId = state.openPopupPlaceId;
-  for (const { marker } of markerById.values()) marker.remove();
-  markerById.clear();
-
-  const { stopNumberById, todayGroupIds } = getGroupMeta();
-  for (const place of getVisiblePlaces()) {
-    const color = getGroupColor(state.trip.groups, place.groupId);
-    const cat = getCategory(place.category);
-    const stopNum = stopNumberById.get(place.id);
-    const group = state.trip.groups.find((g) => g.id === place.groupId);
-    const isToday = Boolean(place.groupId && todayGroupIds.has(place.groupId));
-    const stats = getRatingStats(place);
-    const starDisplay = stats.myScore !== null ? stats.myScore : Math.round(stats.avg || 0);
-    const starsHtml = [1, 2, 3, 4, 5]
-      .map((n) => `<button type="button" class="rate-star-btn ${n <= starDisplay ? 'filled' : ''}" data-score="${n}" title="Rate ${n}/5" aria-label="Rate ${n} out of 5">★</button>`)
-      .join('');
-
-    const popupHtml = `
-      <div class="popup-box" data-place-id="${esc(place.id)}">
-        <div class="popup-title">${cat.icon} ${esc(place.name)}</div>
-        <div class="popup-sub">${group ? `${stopNum ? `#${stopNum} · ` : ''}${esc(group.name)}` : 'Inbox'}${place.time ? ` · ${esc(place.time)}` : ''}${place.addedBy ? ` · ${esc(place.addedBy)}` : ''}</div>
-        ${place.notes ? `<div class="popup-notes">${esc(place.notes)}</div>` : ''}
-        <div class="popup-actions">
-          <button class="mini-btn popup-vote-toggle" type="button" title="${esc(stats.tooltip)}">${stats.count ? `★ ${stats.formatted}` : '★ Vote'}</button>
-          <a class="mini-btn" href="${esc(buildGoogleMapsLink(place))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
-          <button class="mini-btn popup-edit-btn" type="button">✎ Edit</button>
-        </div>
-        <div class="popup-rating hidden">
-          <button type="button" class="rate-zero-btn ${stats.myScore === 0 ? 'active' : ''}" data-score="0" title="Rate 0/5">0</button>
-          ${starsHtml}
-          <span class="popup-rating-avg">${stats.myScore !== null ? `Yours: ${stats.myScore}` : '0–5'}</span>
-        </div>
-      </div>`;
-
-    const pinEl = document.createElement('div');
-    pinEl.className = `custom-pin-wrap ${isToday ? 'is-today' : ''}`;
-    pinEl.innerHTML = `<div class="custom-pin" style="background:${color}"><span class="custom-pin-inner">${esc(cat.icon)}</span></div>${stopNum ? `<span class="custom-pin-num">${esc(stopNum)}</span>` : ''}`;
-
-    const popup = new maplibregl.Popup({ offset: [0, -34], maxWidth: '280px', focusAfterOpen: false }).setHTML(popupHtml);
-    popup.on('open', () => { state.openPopupPlaceId = place.id; });
-    popup.on('close', () => { if (state.openPopupPlaceId === place.id) state.openPopupPlaceId = null; });
-
-    const marker = new maplibregl.Marker({ element: pinEl, anchor: 'bottom' })
-      .setLngLat([place.lng, place.lat])
-      .setPopup(popup)
-      .addTo(map);
-    if (isToday) marker.getElement().style.zIndex = '10';
-
-    pinEl.addEventListener('click', () => {
-      clearTimeout(focusTimer);
-      state.selectedPlaceId = place.id;
-      highlightSelectedCard();
-      closeOtherPopups(place.id);
-    });
-    markerById.set(place.id, { marker, popup });
+  for (const store of [markerById, candidateMarkerById]) {
+    for (const { marker } of store.values()) marker.remove();
+    store.clear();
   }
 
-  if (reopenId && markerById.has(reopenId)) {
+  const clusterPreview = new Map(), focusedGroups = new Set();
+  for (const c of state.aiClusterReview || []) {
+    const base = c.targetGroupId ? getPlacesForGroup(c.targetGroupId).length : 0;
+    c.placeIds.forEach((pid, idx) => clusterPreview.set(pid, { clusterId: c.id, color: c.color, stopNum: base + idx + 1 }));
+    if (state.aiFocusedClusterId === c.id && c.targetGroupId) focusedGroups.add(c.targetGroupId);
+  }
+  const orderPreview = new Map((state.aiOrderReview?.orderedIds || []).map((pid, idx) => [pid, idx + 1]));
+
+  const { stopNumberById, todayGroupIds } = getGroupMeta();
+  for (const place of state.aiClusterReview?.length ? state.trip.places : getVisiblePlaces()) {
+    const preview = clusterPreview.get(place.id);
+    const orderNum = orderPreview.get(place.id);
+    const color = preview ? preview.color : getGroupColor(state.trip.groups, place.groupId);
+    const cat = getCategory(place.category);
+    const stopNum = preview ? preview.stopNum : orderNum ?? stopNumberById.get(place.id);
+    const group = state.trip.groups.find((g) => g.id === place.groupId);
+    const isToday = !preview && Boolean(place.groupId && todayGroupIds.has(place.groupId));
+    const isDimmed = Boolean(state.aiClusterReview?.length && state.aiFocusedClusterId && preview?.clusterId !== state.aiFocusedClusterId && !(place.groupId && focusedGroups.has(place.groupId)));
+    const stats = getRatingStats(place);
+    const starDisplay = stats.myScore !== null ? stats.myScore : Math.round(stats.avg || 0);
+    const starsHtml = [1, 2, 3, 4, 5].map((n) => `<button type="button" class="rate-star-btn ${n <= starDisplay ? 'filled' : ''}" data-score="${n}" title="Rate ${n}/5" aria-label="Rate ${n} out of 5">★</button>`).join('');
+
+    addMapPin(markerById, place.id, [place.lng, place.lat], {
+      cls: `custom-pin-wrap ${isToday ? 'is-today' : ''} ${preview || orderNum ? 'is-cluster-preview' : ''} ${isDimmed ? 'is-dimmed' : ''}`,
+      color, icon: cat.icon, badge: stopNum, zIndex: isToday || preview ? '10' : '',
+      popupHtml: `
+        <div class="popup-box" data-place-id="${esc(place.id)}">
+          <div class="popup-title">${cat.icon} ${esc(place.name)}</div>
+          <div class="popup-sub">${group ? `${stopNum ? `#${stopNum} · ` : ''}${esc(group.name)}` : 'Inbox'}${place.time ? ` · ${esc(place.time)}` : ''}${place.addedBy ? ` · ${esc(place.addedBy)}` : ''}</div>
+          ${place.notes ? `<div class="popup-notes">${esc(place.notes)}</div>` : ''}
+          <div class="popup-actions">
+            <button class="mini-btn popup-vote-toggle" type="button" title="${esc(stats.tooltip)}">${stats.count ? `★ ${stats.formatted}` : '★ Vote'}</button>
+            <a class="mini-btn" href="${esc(buildGoogleMapsLink(place))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
+            <button class="mini-btn popup-edit-btn" type="button">✎ Edit</button>
+            ${state.aiConfig ? `<button class="mini-btn ai-mini-btn popup-nearby-btn" type="button" title="Suggest nearby places using the connected model">✨ Nearby</button>` : ''}
+          </div>
+          <div class="popup-rating hidden">
+            <button type="button" class="rate-zero-btn ${stats.myScore === 0 ? 'active' : ''}" data-score="0" title="Rate 0/5">0</button>
+            ${starsHtml}
+            <span class="popup-rating-avg">${stats.myScore !== null ? `Yours: ${stats.myScore}` : '0–5'}</span>
+          </div>
+        </div>`,
+      onClick: () => {
+        clearTimeout(focusTimer);
+        state.selectedPlaceId = place.id;
+        highlightSelectedCard();
+        closeOtherPopups(place.id);
+        if (preview && state.aiFocusedClusterId !== preview.clusterId) {
+          state.aiFocusedClusterId = preview.clusterId;
+          renderAiReview();
+          renderAiPreviewRoutes();
+        }
+      },
+    });
+  }
+
+  for (const cand of state.aiCandidates) {
+    const cat = getCategory(cand.category);
+    const dist = cand.distanceKm != null ? (cand.distanceKm < 1 ? `${Math.round(cand.distanceKm * 1000)}m away` : `${cand.distanceKm.toFixed(1)} km away`) : '';
+    const sub = ['Suggested', dist, cand.grounded ? 'Google Maps' : '', cand.groundedWeb ? 'Web' : ''].filter(Boolean).join(' · ');
+    addMapPin(candidateMarkerById, cand.id, [cand.lng, cand.lat], {
+      cls: 'custom-pin-wrap is-candidate', color: '#4f46e5', icon: cat.icon, badge: '✨', zIndex: '15',
+      popupHtml: `
+        <div class="popup-box" data-candidate-id="${esc(cand.id)}">
+          <div class="popup-title">${cat.icon} ${esc(cand.name)}</div>
+          <div class="popup-sub">${esc(sub)}</div>
+          ${cand.notes ? `<div class="popup-notes">${esc(cand.notes)}</div>` : ''}
+          <div class="popup-actions">
+            <button class="mini-btn accept-btn cand-accept-btn" type="button">✓ Accept</button>
+            <a class="mini-btn" href="${esc(buildGoogleMapsLink(cand))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
+            ${cand.webUrl ? `<a class="mini-btn" href="${esc(cand.webUrl)}" target="_blank" rel="noopener noreferrer">↗ Web</a>` : ''}
+            <button class="mini-btn decline-btn cand-decline-btn" type="button">✕ Decline</button>
+          </div>
+        </div>`,
+      onClick: () => { clearTimeout(focusTimer); closeOtherPopups(cand.id); },
+    });
+  }
+
+  updateCandidatesBanner();
+  renderAiPreviewRoutes();
+  const entry = reopenId && (markerById.get(reopenId) || candidateMarkerById.get(reopenId));
+  if (entry) {
     state.openPopupPlaceId = reopenId;
-    const entry = markerById.get(reopenId);
     if (!entry.popup.isOpen()) entry.marker.togglePopup();
   }
 }
 
-const getMapPadding = () => ({
-  top: 64,
-  bottom: isMobile() && !state.sidebarCollapsed ? (el.sidebar?.offsetHeight || 0) + 40 : 52,
-  left: 52,
-  right: 52,
-});
+const getMapPadding = () => ({ top: 64, bottom: isMobile() && !state.sidebarCollapsed ? (el.sidebar?.offsetHeight || 0) + 40 : 52, left: 52, right: 52 });
+
+function fitMapToPoints(points) {
+  if (!map || !points?.length) return;
+  if (points.length === 1) return map.flyTo({ center: [points[0].lng, points[0].lat], zoom: 15, duration: 550, padding: getMapPadding() });
+  const bounds = new maplibregl.LngLatBounds();
+  for (const p of points) bounds.extend([p.lng, p.lat]);
+  map.fitBounds(bounds, { padding: getMapPadding(), maxZoom: 15, duration: 500 });
+}
 
 function fitMapToVisible() {
   if (!map) return;
   const visible = getVisiblePlaces();
-  if (!visible.length) return map.jumpTo({ center: [10, 20], zoom: 2 });
-  if (visible.length === 1) return map.flyTo({ center: [visible[0].lng, visible[0].lat], zoom: 15, duration: 600, padding: getMapPadding() });
-  const bounds = new maplibregl.LngLatBounds();
-  for (const p of visible) bounds.extend([p.lng, p.lat]);
-  map.fitBounds(bounds, { padding: getMapPadding(), maxZoom: 15, duration: 500 });
+  visible.length ? fitMapToPoints(visible) : map.jumpTo({ center: [10, 20], zoom: 2 });
 }
 
 function focusPlaceOnMap(placeId) {
@@ -404,12 +509,28 @@ function setSettingsMenuOpen(open) {
 function renderTopbar() {
   el.userNameLabel.textContent = state.userName;
   const fb = state.connection?.provider === 'firebase';
-  el.menuConnectedDot.classList.toggle('hidden', !fb);
+  const ai = Boolean(state.aiConfig);
+  el.menuConnectedDot.classList.toggle('hidden', !fb && !ai);
   el.btnConnectDb.classList.toggle('connected-item', fb);
   el.connectDot.classList.toggle('hidden', !fb);
   el.connectIcon.classList.toggle('hidden', fb);
   el.connectLabel.textContent = fb ? state.connection.tripId : 'Connect';
   el.btnConnectDb.title = fb ? `Connected (${state.connection.config.projectId} / ${state.connection.tripId})` : 'Connect to a database';
+
+  el.btnConnectAi.classList.toggle('connected-item', ai);
+  el.aiDot.classList.toggle('hidden', !ai);
+  el.aiIcon.classList.toggle('hidden', ai);
+  el.aiLabel.textContent = ai ? (state.aiConfig.model || ({ openai: 'OpenAI', claude: 'Claude' }[state.aiConfig.provider] || 'Gemini')) : 'AI';
+  el.btnConnectAi.title = ai ? `AI connected (${state.aiConfig.provider} · ${state.aiConfig.model || 'auto'})` : 'Connect your own LLM';
+
+  el.btnAiExplore.classList.toggle('hidden', !ai);
+  el.btnAiPlan.classList.toggle('hidden', !ai);
+  if (ai) {
+    const activeGroup = state.trip.groups.find((g) => g.id === activeGroupOrNull());
+    const tip = activeGroup ? `Suggest visiting order for "${activeGroup.name}" using the connected model` : 'Suggest groups for Inbox places using the connected model';
+    el.btnAiPlan.title = tip;
+    el.btnAiPlan.setAttribute('aria-label', activeGroup ? `Order "${activeGroup.name}"` : 'Plan Inbox');
+  }
 }
 
 function renderGroupTabs() {
@@ -436,6 +557,7 @@ function renderGroupTabs() {
   el.groupHeaderDot.style.background = active.color;
   if (document.activeElement !== el.groupNameInput) el.groupNameInput.value = active.name;
   const stops = getPlacesForGroup(active.id);
+  el.btnAiOrderGroup.classList.toggle('hidden', !state.aiConfig || stops.length < 2);
   el.btnGroupMaps.classList.toggle('hidden', !stops.length);
   if (stops.length) {
     el.btnGroupMaps.href = buildGoogleMapsRouteLink(stops, 'walking');
@@ -570,11 +692,112 @@ function renderFilterToggle() {
   el.filterActiveDot.classList.toggle('hidden', v || (state.activeGroupFilter === 'all' && state.activeCategoryFilter === 'all'));
 }
 
+function renderAiReview() {
+  const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+
+  // Keep staged cluster review synced if places/groups changed remotely
+  if (state.aiClusterReview) {
+    const groupIds = new Set(state.trip.groups.map((g) => g.id));
+    state.aiClusterReview = state.aiClusterReview
+      .map((c) => ({
+        ...c,
+        targetGroupId: c.targetGroupId && groupIds.has(c.targetGroupId) ? c.targetGroupId : null,
+        placeIds: c.placeIds.filter((id) => { const p = placeById.get(id); return p && !p.groupId; }),
+      }))
+      .filter((c) => c.placeIds.length > 0);
+    if (!state.aiClusterReview.length) {
+      state.aiClusterReview = null;
+      state.aiFocusedClusterId = null;
+    } else if (state.aiFocusedClusterId && !state.aiClusterReview.some((c) => c.id === state.aiFocusedClusterId)) {
+      state.aiFocusedClusterId = null;
+    }
+  }
+
+  if (state.aiOrderReview) {
+    const g = state.trip.groups.find((x) => x.id === state.aiOrderReview.groupId);
+    const valid = g ? getPlacesForGroup(g.id) : [];
+    if (!g || valid.length < 2) state.aiOrderReview = null;
+  }
+
+  const reviewing = Boolean(state.aiClusterReview?.length || state.aiOrderReview);
+  el.aiReviewPanel.classList.toggle('hidden', !reviewing);
+  el.placesList.classList.toggle('hidden', reviewing);
+  if (!reviewing) { el.aiReviewPanel.innerHTML = ''; return; }
+
+  if (state.aiClusterReview?.length) {
+    const n = state.aiClusterReview.length;
+    el.aiReviewPanel.innerHTML = `
+      <div class="ai-review-head">
+        <span class="ai-review-title">✨ ${n} proposed group${n === 1 ? '' : 's'}</span>
+        <div class="ai-review-actions">
+          <button type="button" class="mini-btn accept-btn" data-ai-action="accept-all-clusters">✓ Accept all</button>
+          <button type="button" class="mini-btn" data-ai-action="discard-review">Discard</button>
+        </div>
+      </div>
+      ${state.aiClusterReview.map((c) => {
+        const isExisting = Boolean(c.targetGroupId);
+        const focused = state.aiFocusedClusterId === c.id;
+        return `<div class="ai-cluster-card ${focused ? 'focused' : ''}" style="border-left-color:${esc(c.color)}" data-cluster-id="${esc(c.id)}">
+          <div class="ai-cluster-top">
+            <span class="group-dot" style="background:${esc(c.color)}"></span>
+            ${isExisting
+              ? `<span class="ai-cluster-name">${esc(c.name)}</span>`
+              : `<input class="ai-cluster-name-input" type="text" value="${esc(c.name)}" data-cluster-name="${esc(c.id)}" aria-label="New group name" />`}
+            <span class="ai-cluster-tag ${isExisting ? '' : 'is-new'}">${isExisting ? 'Existing' : 'New'}</span>
+          </div>
+          ${c.reason ? `<p class="ai-cluster-reason">${esc(c.reason)}</p>` : ''}
+          <div class="ai-cluster-places">
+            ${c.placeIds.map((pid, idx) => {
+              const p = placeById.get(pid);
+              return p ? `<button type="button" class="ai-cluster-place-btn" data-focus-place="${esc(pid)}"><span class="ai-cluster-idx">${idx + 1}.</span><span>${getCategory(p.category).icon} ${esc(p.name)}</span></button>` : '';
+            }).join('')}
+          </div>
+          <div class="ai-cluster-btns">
+            <button type="button" class="mini-btn decline-btn" data-decline-cluster="${esc(c.id)}">✕ Decline</button>
+            <button type="button" class="mini-btn accept-btn" data-accept-cluster="${esc(c.id)}">✓ Accept</button>
+          </div>
+        </div>`;
+      }).join('')}`;
+    return;
+  }
+
+  const ord = state.aiOrderReview;
+  const group = state.trip.groups.find((g) => g.id === ord.groupId);
+  const hasTimes = Boolean(ord.suggestedTimes && Object.keys(ord.suggestedTimes).length);
+  const applyTimes = ord.applyTimes !== false;
+  el.aiReviewPanel.innerHTML = `
+    <div class="ai-review-head">
+      <span class="ai-review-title">✨ Proposed itinerary</span>
+      <div class="ai-review-actions">
+        <button type="button" class="mini-btn decline-btn" data-ai-action="discard-review">✕ Decline</button>
+        <button type="button" class="mini-btn accept-btn" data-ai-action="accept-order">✓ Accept</button>
+      </div>
+    </div>
+    <div class="ai-cluster-card focused" style="border-left-color:${esc(group?.color || '#4f46e5')}">
+      <div class="ai-cluster-top">
+        <span class="group-dot" style="background:${esc(group?.color || '#4f46e5')}"></span>
+        <span class="ai-cluster-name">${esc(group?.name || 'Group')}</span>
+        <span class="ai-cluster-tag">${ord.orderedIds.length} stops</span>
+      </div>
+      ${ord.reason ? `<p class="ai-cluster-reason">${esc(ord.reason)}</p>` : ''}
+      ${hasTimes ? `<label class="check-row"><input type="checkbox" data-ai-apply-times ${applyTimes ? 'checked' : ''} /><span>Apply suggested times</span></label>` : ''}
+      <div class="ai-cluster-places">
+        ${ord.orderedIds.map((pid, idx) => {
+          const p = placeById.get(pid);
+          if (!p) return '';
+          const t = applyTimes ? (ord.suggestedTimes?.[pid] || p.time || '') : (p.time || '');
+          return `<button type="button" class="ai-cluster-place-btn" data-focus-place="${esc(pid)}"><span class="ai-cluster-idx">#${idx + 1}</span><span class="ai-cluster-place-name">${getCategory(p.category).icon} ${esc(p.name)}</span>${t ? `<span class="meta-pill ai-time-pill">${esc(t)}</span>` : ''}</button>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
 function renderAll() {
   renderTopbar();
   renderGroupTabs();
   renderCategoryBar();
   renderFilterToggle();
+  renderAiReview();
   renderPlacesList();
   renderExpenses();
   renderMap();
@@ -833,6 +1056,210 @@ function downloadFile(filename, content, mime = 'application/json') {
   URL.revokeObjectURL(url);
 }
 
+// ---------- AI Connection & Workflows ----------
+
+const GEMINI_MAPS_TIP = 'Grounds nearby suggestions in real Google Maps places and verified links. May use separate Gemini Maps grounding quota/billing and slightly increase latency.';
+const GEMINI_SEARCH_TIP = 'Searches the live web (e.g. Klook, GetYourGuide, Viator, Atlas Obscura, Time Out, Tabelog) for activities and reviews. May use separate Gemini Search quota/billing and some older models cannot combine Search + Maps.';
+const CLAUDE_SEARCH_TIP = 'Uses Claude Web Search to scout live activities (e.g. Klook, GetYourGuide, Viator, Atlas Obscura, Time Out, Tabelog). Requires Web Search enabled in Anthropic Console and incurs per-search API fees.';
+
+const clearAiReview = () => { state.aiClusterReview = state.aiFocusedClusterId = state.aiOrderReview = null; };
+const aiCacheKey = (c) => `${c.provider}|${c.baseUrl}|${c.apiKey}`;
+
+function syncAiSearchCopy(provider, labelEl, tipEl, mapsTipEl) {
+  const isClaude = provider === 'claude';
+  labelEl.textContent = isClaude ? 'Use Web Search' : 'Use Google Search';
+  tipEl.title = isClaude ? CLAUDE_SEARCH_TIP : GEMINI_SEARCH_TIP;
+  if (mapsTipEl) mapsTipEl.title = GEMINI_MAPS_TIP;
+}
+
+function syncAiProviderFields() {
+  const provider = el.aiProvider.value;
+  const isGemini = provider === 'gemini', isClaude = provider === 'claude', isOpenAi = provider === 'openai';
+  el.aiBaseUrlField.classList.toggle('hidden', !isOpenAi);
+  el.aiBaseUrl.required = isOpenAi;
+  el.aiMapsGroundingWrap.classList.toggle('hidden', isOpenAi);
+  el.aiMapsRow.classList.toggle('hidden', !isGemini);
+  syncAiSearchCopy(provider, el.aiSearchLabel, el.aiSearchTip, el.aiMapsTip);
+  el.aiGuideGemini.classList.toggle('hidden', !isGemini);
+  el.aiGuideClaude.classList.toggle('hidden', !isClaude);
+  el.aiGuideOpenai.classList.toggle('hidden', !isOpenAi);
+  el.aiApiKey.placeholder = isClaude ? 'sk-ant-...' : isOpenAi ? 'sk-or-...' : 'AIza...';
+  if (isOpenAi && !el.aiBaseUrl.value.trim()) el.aiBaseUrl.value = 'https://openrouter.ai/api/v1';
+}
+
+function updateAiConnectedMeta() {
+  const cfg = state.aiConfig;
+  if (!cfg) return;
+  const label = cfg.provider === 'claude' ? 'Claude' : cfg.provider === 'openai' ? (cfg.baseUrl || 'OpenAI-compatible') : 'Gemini';
+  el.aiConnectedMeta.textContent = `(${label} · ${cfg.model || 'auto'})`;
+}
+
+function renderAiModelOptions(models, current) {
+  const list = models.includes(current) ? models : [current, ...models].filter(Boolean);
+  el.aiModelSelect.innerHTML = list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  el.aiModelSelect.value = current;
+}
+
+async function loadAiModelsForModal(cfg) {
+  const key = aiCacheKey(cfg);
+  if (aiModelsCache?.key === key) return renderAiModelOptions(aiModelsCache.models, cfg.model);
+  el.aiModelSelect.innerHTML = `<option value="${esc(cfg.model)}">${esc(cfg.model)} (loading…)</option>`;
+  el.aiModelSelect.disabled = true;
+  try {
+    const { models } = await fetchAvailableModels(cfg);
+    aiModelsCache = { key, models };
+    if (state.aiConfig && aiCacheKey(state.aiConfig) === key) renderAiModelOptions(models, state.aiConfig.model);
+  } catch (err) {
+    renderAiModelOptions([cfg.model], cfg.model);
+    el.aiModelError.textContent = err?.message || 'Could not load available models.';
+    el.aiModelError.classList.remove('hidden');
+  } finally {
+    el.aiModelSelect.disabled = false;
+  }
+}
+
+function openAiModal() {
+  el.aiError.classList.add('hidden');
+  el.aiModelError.classList.add('hidden');
+  const cfg = state.aiConfig, connected = Boolean(cfg);
+  el.aiModalTitle.textContent = connected ? 'AI' : 'Connect AI';
+  el.aiConnectedView.classList.toggle('hidden', !connected);
+  el.aiConnectView.classList.toggle('hidden', connected);
+  if (connected) {
+    updateAiConnectedMeta();
+    const isGemini = cfg.provider === 'gemini', showSearch = isGemini || cfg.provider === 'claude';
+    el.aiConnectedGroundingWrap.classList.toggle('hidden', !showSearch);
+    el.aiConnectedMapsRow.classList.toggle('hidden', !isGemini);
+    if (showSearch) {
+      el.aiConnectedGrounding.checked = cfg.mapsGrounding !== false;
+      el.aiConnectedSearch.checked = Boolean(cfg.searchGrounding);
+      syncAiSearchCopy(cfg.provider, el.aiConnectedSearchLabel, el.aiConnectedSearchTip, el.aiConnectedMapsTip);
+    }
+    loadAiModelsForModal(cfg);
+  } else {
+    syncAiProviderFields();
+  }
+  el.aiModal.classList.remove('hidden');
+}
+
+function closeAiPromptModal() {
+  aiReqSeq++;
+  aiPromptContext = null;
+  el.btnAiPromptGo.disabled = false;
+  el.btnAiPromptGo.textContent = '✨ Suggest';
+  closeModal(el.aiPromptModal);
+}
+
+function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
+  aiPromptContext = ctx;
+  el.aiPromptTitle.textContent = title;
+  el.aiPromptDesc.textContent = desc;
+  el.aiPromptLabel.textContent = label;
+  el.aiPromptInput.value = '';
+  el.aiPromptInput.placeholder = placeholder;
+  el.aiPromptError.classList.add('hidden');
+  el.btnAiPromptGo.disabled = false;
+  el.btnAiPromptGo.textContent = `✨ ${btnText}`;
+  el.aiPromptModal.classList.remove('hidden');
+  el.aiPromptInput.focus();
+}
+
+function openClusterPrompt() {
+  if (!state.aiConfig) return openAiModal();
+  const n = state.trip.places.filter((p) => !p.groupId).length;
+  if (!n) return showToast('No places in Inbox to plan');
+  showAiPrompt({ mode: 'cluster' }, { title: `Planning (${n})`, desc: 'Ask the connected model to suggest groups for places from your inbox.', label: 'Preferences', placeholder: 'e.g. 3 days by neighborhood, relaxed pace…', btnText: 'Plan' });
+}
+
+function openOrderGroupPrompt(groupId) {
+  if (!state.aiConfig) return openAiModal();
+  const group = state.trip.groups.find((g) => g.id === groupId);
+  if (!group || getPlacesForGroup(group.id).length < 2) return showToast('Need at least 2 places in this group');
+  showAiPrompt({ mode: 'order', groupId }, { title: `Order "${group.name}"`, desc: 'Ask the connected model to suggest a visiting order for this group.', label: 'Preferences', placeholder: 'e.g. morning shrines, evening dinner…', btnText: 'Order' });
+}
+
+function openNearbyPrompt({ lat, lng, anchorName = '', targetGroupId = null }) {
+  if (!state.aiConfig) return openAiModal();
+  const ctx = { mode: 'nearby', lat, lng, anchorName, areaLabel: '', targetGroupId };
+  showAiPrompt(ctx, { title: anchorName ? `Near ${anchorName}` : 'Suggest nearby', desc: 'Ask the connected model to suggest new activities nearby.', label: 'Interests', placeholder: 'e.g. ramen, quiet shrines, coffee…', btnText: 'Suggest' });
+  reverseGeocode(lat, lng).then((area) => { if (aiPromptContext === ctx && area) ctx.areaLabel = area; }).catch(() => {});
+}
+
+function commitClusters(clusters, toastMsg) {
+  commitTrip((t) => {
+    for (const c of clusters) {
+      let gid = c.targetGroupId && t.groups.some((g) => g.id === c.targetGroupId) ? c.targetGroupId : null;
+      if (!gid) { gid = uid('group'); t.groups.push({ id: gid, name: c.name.trim() || 'New Group', color: c.color }); }
+      let nextOrder = t.places.filter((p) => p.groupId === gid).length;
+      for (const pid of c.placeIds) {
+        const p = t.places.find((x) => x.id === pid && !x.groupId);
+        if (p) { p.groupId = gid; p.order = nextOrder++; }
+      }
+    }
+  });
+  showToast(toastMsg);
+}
+
+function acceptCluster(clusterId) {
+  const c = state.aiClusterReview?.find((x) => x.id === clusterId);
+  if (!c) return;
+  const remaining = state.aiClusterReview.filter((x) => x.id !== clusterId);
+  state.aiClusterReview = remaining.length ? remaining : null;
+  if (state.aiFocusedClusterId === clusterId) state.aiFocusedClusterId = null;
+  commitClusters([c], `Accepted "${c.name}"`);
+}
+
+function declineCluster(clusterId) {
+  if (!state.aiClusterReview) return;
+  const remaining = state.aiClusterReview.filter((x) => x.id !== clusterId);
+  state.aiClusterReview = remaining.length ? remaining : null;
+  if (state.aiFocusedClusterId === clusterId) state.aiFocusedClusterId = null;
+  renderAll();
+}
+
+function acceptAllClusters() {
+  const clusters = state.aiClusterReview;
+  if (!clusters?.length) return;
+  clearAiReview();
+  commitClusters(clusters, `Applied ${clusters.length} group${clusters.length === 1 ? '' : 's'}`);
+}
+
+function acceptOrderReview() {
+  const ord = state.aiOrderReview;
+  if (!ord) return;
+  const applyTimes = ord.applyTimes !== false;
+  state.aiOrderReview = null;
+  commitTrip((t) => {
+    const rank = new Map(ord.orderedIds.map((id, i) => [id, i]));
+    const stops = t.places.filter((p) => p.groupId === ord.groupId).sort((a, b) => (rank.get(a.id) ?? 9999) - (rank.get(b.id) ?? 9999));
+    stops.forEach((p, i) => { p.order = i; if (applyTimes && ord.suggestedTimes?.[p.id]) p.time = ord.suggestedTimes[p.id]; });
+  });
+  showToast(applyTimes && ord.suggestedTimes && Object.keys(ord.suggestedTimes).length ? 'Updated itinerary order & times' : 'Updated group itinerary order');
+}
+
+function acceptCandidate(candId) {
+  const cand = state.aiCandidates.find((c) => c.id === candId);
+  if (!cand) return;
+  state.aiCandidates = state.aiCandidates.filter((c) => c.id !== candId);
+  const gid = cand.targetGroupId ?? activeGroupOrNull(), savedId = uid('p');
+  commitTrip((t) => {
+    const targetGid = gid && t.groups.some((g) => g.id === gid) ? gid : null;
+    t.places.push({
+      id: savedId, name: cand.name, lat: cand.lat, lng: cand.lng, groupId: targetGid,
+      category: cand.category || 'sight', time: '', sourceUrl: cand.sourceUrl || '', notes: cand.notes || '',
+      order: t.places.filter((p) => p.groupId === targetGid).length, addedBy: state.userName, ratings: {},
+    });
+  });
+  focusPlaceOnMap(savedId);
+  showToast(`Added "${cand.name}"`);
+}
+
+function declineCandidate(candId) {
+  state.aiCandidates = state.aiCandidates.filter((c) => c.id !== candId);
+  if (state.openPopupPlaceId === candId) state.openPopupPlaceId = null;
+  renderMap();
+}
+
 // ---------- Panel Resize & Gestures ----------
 
 function attachPanelResizeDrag(handleEl, onClick) {
@@ -935,7 +1362,7 @@ function wireEvents() {
       return;
     }
     tx = e.touches[0].clientX; ty = e.touches[0].clientY;
-    tScroll = e.target.closest('.places-list, .expenses-scroll');
+    tScroll = e.target.closest('.places-list, .expenses-scroll, .ai-review-panel');
     tStartScrollTop = tScroll ? tScroll.scrollTop : 0;
   }, { passive: true });
   el.sidebar.addEventListener('touchcancel', () => { tx = ty = tScroll = null; }, { passive: true });
@@ -973,6 +1400,12 @@ function wireEvents() {
   // Delegated popup actions (capture phase so map popup handlers cannot swallow clicks)
   el.mapCanvas.addEventListener('click', (e) => {
     const box = e.target.closest('.popup-box');
+    const candId = box?.dataset.candidateId;
+    if (candId) {
+      if (e.target.closest('.cand-accept-btn')) return acceptCandidate(candId);
+      if (e.target.closest('.cand-decline-btn')) return declineCandidate(candId);
+      return;
+    }
     const placeId = box?.dataset.placeId;
     if (!placeId) return;
     if (e.target.closest('.popup-vote-toggle')) {
@@ -987,6 +1420,14 @@ function wireEvents() {
     if (e.target.closest('.popup-edit-btn')) {
       const target = state.trip.places.find((p) => p.id === placeId);
       if (target) openPlaceModal(target);
+      return;
+    }
+    if (e.target.closest('.popup-nearby-btn')) {
+      const target = state.trip.places.find((p) => p.id === placeId);
+      if (target) {
+        closeOtherPopups();
+        openNearbyPrompt({ lat: target.lat, lng: target.lng, anchorName: target.name, targetGroupId: activeGroupOrNull() });
+      }
     }
   }, true);
 
@@ -999,6 +1440,7 @@ function wireEvents() {
     if (!btn) return;
     const next = btn.dataset.groupFilter;
     if (document.activeElement === el.groupNameInput) el.groupNameInput.blur();
+    if (state.aiOrderReview && state.aiOrderReview.groupId !== next) state.aiOrderReview = null;
     state.activeGroupFilter = next;
     renderAll();
     fitMapToVisible();
@@ -1101,6 +1543,7 @@ function wireEvents() {
   el.tabExpenses.addEventListener('click', () => { clearTimeout(focusTimer); setActivePanel('expenses'); setSettingsMenuOpen(false); });
   el.btnUser.addEventListener('click', () => { setSettingsMenuOpen(false); openUserModal(false); });
   el.btnConnectDb.addEventListener('click', () => { setSettingsMenuOpen(false); openDbModal(); });
+  el.btnConnectAi.addEventListener('click', () => { setSettingsMenuOpen(false); openAiModal(); });
   el.btnBackup.addEventListener('click', () => {
     setSettingsMenuOpen(false);
     const connected = Boolean(state.connection);
@@ -1197,17 +1640,226 @@ function wireEvents() {
   // Map toolbar & global modals/keys
   el.btnDropPin.addEventListener('click', () => setDropPinMode(!state.dropPinMode));
   el.btnCancelDrop.addEventListener('click', () => setDropPinMode(false));
+  el.btnAiExplore.addEventListener('click', () => setAiExploreMode(!state.aiExploreMode));
+  el.btnCancelExplore.addEventListener('click', () => setAiExploreMode(false));
+  el.btnClearCandidates.addEventListener('click', () => { state.aiCandidates = []; closeOtherPopups(); renderMap(); });
   el.btnFitBounds.addEventListener('click', fitMapToVisible);
 
-  document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => { const m = document.getElementById(b.dataset.close); if (m) closeModal(m); }));
-  [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach((m) => bindBackdropClose(m, () => closeModal(m)));
+  // AI Plan triggers & Review panel
+  el.btnAiPlan.addEventListener('click', () => {
+    const gid = activeGroupOrNull();
+    gid ? openOrderGroupPrompt(gid) : openClusterPrompt();
+  });
+  el.btnAiOrderGroup.addEventListener('click', () => {
+    const gid = activeGroupOrNull();
+    if (gid) openOrderGroupPrompt(gid);
+  });
+
+  el.aiReviewPanel.addEventListener('input', (e) => {
+    const inp = e.target.closest('.ai-cluster-name-input');
+    if (!inp || !state.aiClusterReview) return;
+    const c = state.aiClusterReview.find((x) => x.id === inp.dataset.clusterName);
+    if (c) c.name = inp.value;
+  });
+  el.aiReviewPanel.addEventListener('change', (e) => {
+    const cb = e.target.closest('[data-ai-apply-times]');
+    if (!cb || !state.aiOrderReview) return;
+    state.aiOrderReview.applyTimes = cb.checked;
+    renderAiReview();
+  });
+  el.aiReviewPanel.addEventListener('click', (e) => {
+    if (e.target.closest('.ai-cluster-name-input, .check-row')) return;
+    const actionBtn = e.target.closest('[data-ai-action]');
+    if (actionBtn) {
+      const act = actionBtn.dataset.aiAction;
+      if (act === 'accept-all-clusters') return acceptAllClusters();
+      if (act === 'accept-order') return acceptOrderReview();
+      if (act === 'discard-review') { clearAiReview(); return renderAll(); }
+    }
+    const acceptBtn = e.target.closest('[data-accept-cluster]');
+    if (acceptBtn) return acceptCluster(acceptBtn.dataset.acceptCluster);
+    const declineBtn = e.target.closest('[data-decline-cluster]');
+    if (declineBtn) return declineCluster(declineBtn.dataset.declineCluster);
+    const focusBtn = e.target.closest('[data-focus-place]');
+    if (focusBtn) return focusPlaceOnMap(focusBtn.dataset.focusPlace);
+
+    const card = e.target.closest('.ai-cluster-card[data-cluster-id]');
+    if (card && state.aiClusterReview) {
+      const cid = card.dataset.clusterId;
+      state.aiFocusedClusterId = state.aiFocusedClusterId === cid ? null : cid;
+      renderAiReview();
+      renderMap();
+      if (state.aiFocusedClusterId) {
+        const c = state.aiClusterReview.find((x) => x.id === cid);
+        if (c) {
+          const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+          const pts = [...(c.targetGroupId ? getPlacesForGroup(c.targetGroupId) : []), ...c.placeIds.map((id) => placeById.get(id)).filter(Boolean)];
+          fitMapToPoints(pts);
+        }
+      }
+    }
+  });
+
+  // AI Connect & Prompt modals
+  el.aiModal.addEventListener('click', (e) => {
+    const tip = e.target.closest('.info-tip');
+    if (!tip) return;
+    e.preventDefault();
+    e.stopPropagation();
+    showToast(tip.title, 4800);
+  });
+  el.aiProvider.addEventListener('change', syncAiProviderFields);
+  el.aiForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    el.aiError.classList.add('hidden');
+    el.btnAiConnect.disabled = true;
+    el.btnAiConnect.textContent = 'Connecting…';
+    try {
+      const provider = ['gemini', 'claude', 'openai'].includes(el.aiProvider.value) ? el.aiProvider.value : 'gemini';
+      const draft = {
+        provider,
+        apiKey: el.aiApiKey.value.trim(),
+        baseUrl: provider === 'openai' ? el.aiBaseUrl.value.trim().replace(/\/+$/, '') : '',
+        model: '',
+        mapsGrounding: provider === 'gemini' ? el.aiMapsGrounding.checked : false,
+        searchGrounding: (provider === 'gemini' || provider === 'claude') ? el.aiSearchGrounding.checked : false,
+      };
+      const { models, recommended } = await fetchAvailableModels(draft);
+      if (!recommended) throw new Error('No compatible models were returned by this endpoint.');
+      draft.model = recommended;
+      aiModelsCache = { key: aiCacheKey(draft), models };
+      state.aiConfig = draft;
+      saveAiConfig(draft);
+      el.aiApiKey.value = '';
+      closeModal(el.aiModal);
+      renderAll();
+      showToast(`AI connected (${draft.model})`);
+    } catch (err) {
+      el.aiError.textContent = err?.message || 'Could not connect to AI provider.';
+      el.aiError.classList.remove('hidden');
+    } finally {
+      el.btnAiConnect.disabled = false;
+      el.btnAiConnect.textContent = 'Connect';
+    }
+  });
+
+  el.aiModelSelect.addEventListener('change', () => {
+    if (!state.aiConfig) return;
+    const nextModel = el.aiModelSelect.value;
+    if (!nextModel || nextModel === state.aiConfig.model) return;
+    state.aiConfig = { ...state.aiConfig, model: nextModel };
+    saveAiConfig(state.aiConfig);
+    updateAiConnectedMeta();
+    renderTopbar();
+    showToast(`Model set to ${nextModel}`);
+  });
+
+  const saveConnectedGrounding = () => {
+    if (!state.aiConfig || !['gemini', 'claude'].includes(state.aiConfig.provider)) return;
+    state.aiConfig = {
+      ...state.aiConfig,
+      mapsGrounding: state.aiConfig.provider === 'gemini' ? el.aiConnectedGrounding.checked : false,
+      searchGrounding: el.aiConnectedSearch.checked,
+    };
+    saveAiConfig(state.aiConfig);
+  };
+  el.aiConnectedGrounding.addEventListener('change', saveConnectedGrounding);
+  el.aiConnectedSearch.addEventListener('change', saveConnectedGrounding);
+
+  el.btnDisconnectAi.addEventListener('click', () => {
+    state.aiConfig = aiModelsCache = null;
+    saveAiConfig(null);
+    setAiExploreMode(false);
+    state.aiCandidates = [];
+    clearAiReview();
+    closeModal(el.aiModal);
+    renderAll();
+    showToast('AI disconnected');
+  });
+
+  el.aiPromptForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!aiPromptContext || !state.aiConfig) return;
+    const ctx = aiPromptContext, hint = el.aiPromptInput.value.trim(), seq = ++aiReqSeq;
+    el.aiPromptError.classList.add('hidden');
+    el.btnAiPromptGo.disabled = true;
+    el.btnAiPromptGo.textContent = 'Thinking…';
+    try {
+      if (ctx.mode === 'cluster') {
+        const clusters = await suggestInboxClusters(state.aiConfig, {
+          inboxPlaces: state.trip.places.filter((p) => !p.groupId),
+          existingGroups: state.trip.groups,
+          allPlaces: state.trip.places,
+          userHint: hint,
+        });
+        if (seq !== aiReqSeq) return;
+        const usedColors = state.trip.groups.map((g) => ({ color: g.color }));
+        const colored = clusters.map((c) => {
+          const existing = c.targetGroupId && state.trip.groups.find((g) => g.id === c.targetGroupId);
+          const color = existing ? existing.color : pickNextGroupColor(usedColors);
+          if (!existing) usedColors.push({ color });
+          return { ...c, color };
+        });
+        clearAiReview();
+        state.aiClusterReview = colored;
+        closeAiPromptModal();
+        setActivePanel('plan');
+        renderAll();
+        const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+        fitMapToPoints(colored.flatMap((c) => c.placeIds.map((id) => placeById.get(id)).filter(Boolean)));
+        showToast(`Proposed ${colored.length} group${colored.length === 1 ? '' : 's'}`);
+      } else if (ctx.mode === 'order') {
+        const group = state.trip.groups.find((g) => g.id === ctx.groupId);
+        const groupPlaces = group ? getPlacesForGroup(group.id) : [];
+        const proposal = await suggestGroupOrder(state.aiConfig, { group, groupPlaces, userHint: hint });
+        if (seq !== aiReqSeq) return;
+        clearAiReview();
+        state.aiOrderReview = { groupId: ctx.groupId, applyTimes: true, ...proposal };
+        closeAiPromptModal();
+        setActivePanel('plan');
+        renderAll();
+        fitMapToPoints(groupPlaces);
+        showToast('Proposed visiting order');
+      } else if (ctx.mode === 'nearby') {
+        const { candidates } = await suggestNearbyPlaces(state.aiConfig, {
+          lat: ctx.lat, lng: ctx.lng, areaLabel: ctx.areaLabel, anchorName: ctx.anchorName,
+          existingPlaces: [...state.trip.places, ...state.aiCandidates], interests: hint,
+        });
+        if (seq !== aiReqSeq) return;
+        const tagged = candidates.map((c) => ({ ...c, targetGroupId: ctx.targetGroupId }));
+        state.aiCandidates = [...state.aiCandidates, ...tagged];
+        closeAiPromptModal();
+        if (isMobile()) setSidebarCollapsed(true);
+        renderMap();
+        fitMapToPoints([{ lat: ctx.lat, lng: ctx.lng }, ...tagged]);
+        showToast(`Added ${tagged.length} suggestion${tagged.length === 1 ? '' : 's'} — click pins to review`);
+      }
+    } catch (err) {
+      if (seq !== aiReqSeq) return;
+      el.aiPromptError.textContent = err?.message || 'AI request failed.';
+      el.aiPromptError.classList.remove('hidden');
+      el.btnAiPromptGo.disabled = false;
+      el.btnAiPromptGo.textContent = `✨ ${ctx.mode === 'cluster' ? 'Plan' : ctx.mode === 'order' ? 'Order' : 'Suggest'}`;
+    }
+  });
+
+  document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => {
+    const id = b.dataset.close;
+    if (id === 'ai-prompt-modal') return closeAiPromptModal();
+    const m = document.getElementById(id);
+    if (m) closeModal(m);
+  }));
+  [el.placeModal, el.expenseModal, el.dbModal, el.backupModal, el.aiModal].forEach((m) => bindBackdropClose(m, () => closeModal(m)));
+  bindBackdropClose(el.aiPromptModal, closeAiPromptModal);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach(closeModal);
+      [el.placeModal, el.expenseModal, el.dbModal, el.backupModal, el.aiModal].forEach(closeModal);
+      if (!el.aiPromptModal.classList.contains('hidden')) closeAiPromptModal();
       setSettingsMenuOpen(false);
       if (!el.userModal.classList.contains('hidden')) dismissUserModal();
       closeOtherPopups();
+      setAiExploreMode(false);
       return setDropPinMode(false);
     }
     const active = document.activeElement;

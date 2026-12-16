@@ -75,7 +75,7 @@ export function parseGoogleMapsInput(input) {
 
 export function buildGoogleMapsLink(place) {
   const url = (place.sourceUrl || '').trim();
-  const isGmaps = /^https?:\/\/(www\.)?(google\.[^/]+\/maps|maps\.google\.[^/]+|maps\.app\.goo\.gl)/i.test(url);
+  const isGmaps = /^https?:\/\/(www\.)?(google\.[^/]+\/maps|maps\.google\.[^/]+|maps\.app\.goo\.gl|goo\.gl\/maps)/i.test(url);
   const isTruncated = /\/maps\/place\//i.test(url) && !/\/data=!/i.test(url);
   if (isGmaps && !isTruncated) return url;
   return `https://www.google.com/maps/search/?api=1&query=${Number(place.lat).toFixed(6)},${Number(place.lng).toFixed(6)}`;

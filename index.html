@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=6" />
+    <link rel="stylesheet" href="./styles.css?v=22" />
   </head>
   <body>
     <div id="app" class="app-shell">
@@ -24,6 +24,7 @@
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4h12M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
                   <span id="filter-active-dot" class="filter-active-dot hidden"></span>
                 </button>
+                <button id="btn-ai-plan" class="filter-toggle-btn ai-trigger-btn hidden" type="button" title="Plan Inbox with connected model" aria-label="Plan Inbox">✨</button>
               </div>
               <div id="search-results" class="search-dropdown hidden" role="listbox"></div>
               <div id="smart-feedback" class="smart-feedback hidden"></div>
@@ -40,6 +41,7 @@
                   <input id="group-name-input" class="group-name-input" type="text" aria-label="Group name" title="Rename group" />
                 </div>
                 <div class="group-header-meta">
+                  <button id="btn-ai-order-group" class="mini-btn ai-mini-btn hidden" type="button" title="Suggest a visiting order using the connected model">✨ Order</button>
                   <a id="btn-group-maps" class="mini-btn hidden" href="#" target="_blank" rel="noopener noreferrer" title="Open group route in Google Maps">↗ Maps</a>
                   <span class="group-header-sep" aria-hidden="true"></span>
                   <button id="btn-delete-group" class="danger-link" type="button" title="Remove group">Remove</button>
@@ -48,6 +50,7 @@
               <section id="category-bar" class="category-bar"></section>
             </div>
 
+            <section id="ai-review-panel" class="ai-review-panel hidden" aria-live="polite"></section>
             <section id="places-list" class="places-list" aria-live="polite"></section>
           </div>
 
@@ -77,6 +80,7 @@
           <div id="map" class="map-canvas"></div>
 
           <div class="map-toolbar">
+            <button id="btn-ai-explore" class="map-chip hidden" type="button" title="Suggest nearby places using the connected model">✨ Explore</button>
             <button id="btn-drop-pin" class="map-chip" type="button" title="Drop a pin on the map">📍 Pin</button>
             <button id="btn-fit-bounds" class="map-chip" type="button" title="Fit pins">⤢ Fit</button>
             <div class="menu-anchor">
@@ -99,6 +103,11 @@
                   <span id="connect-icon" class="popover-item-icon" aria-hidden="true">☁️</span>
                   <span id="connect-label" class="popover-item-text">Connect</span>
                 </button>
+                <button id="btn-connect-ai" class="popover-item" type="button" role="menuitem">
+                  <span id="ai-dot" class="status-dot hidden"></span>
+                  <span id="ai-icon" class="popover-item-icon" aria-hidden="true">✨</span>
+                  <span id="ai-label" class="popover-item-text">AI</span>
+                </button>
                 <button id="btn-backup" class="popover-item" type="button" role="menuitem">
                   <span class="popover-item-icon" aria-hidden="true">💾</span>
                   <span class="popover-item-text">Backup</span>
@@ -109,6 +118,12 @@
 
           <div id="drop-pin-banner" class="drop-pin-banner hidden">
             Click map to place pin · <button id="btn-cancel-drop" class="banner-link" type="button">Cancel</button>
+          </div>
+          <div id="ai-explore-banner" class="drop-pin-banner hidden">
+            Click map to suggest nearby · <button id="btn-cancel-explore" class="banner-link" type="button">Cancel</button>
+          </div>
+          <div id="ai-candidates-banner" class="drop-pin-banner ai-candidates-banner hidden">
+            <span id="ai-candidates-text"></span> · <button id="btn-clear-candidates" class="banner-link" type="button">Dismiss</button>
           </div>
         </section>
       </main>
@@ -302,9 +317,130 @@ service cloud.firestore {
       </div>
     </div>
 
+    <div id="ai-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+      <div class="modal-card modal-wide">
+        <div class="modal-header">
+          <h2 id="ai-modal-title">Connect AI</h2>
+          <button class="icon-btn" type="button" data-close="ai-modal" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <section id="ai-connected-view" class="hidden">
+            <div class="connected-status">
+              <span class="status-dot"></span><span>Connected</span>
+              <span id="ai-connected-meta" class="connected-sub"></span>
+            </div>
+            <div class="firebase-form">
+              <div class="field">
+                <label for="ai-model-select">Model</label>
+                <select id="ai-model-select" class="text-input mono"></select>
+              </div>
+              <div id="ai-model-error" class="form-error hidden"></div>
+              <div id="ai-connected-grounding-wrap" class="check-group hidden">
+                <label id="ai-connected-maps-row" class="check-row">
+                  <input id="ai-connected-grounding" type="checkbox" checked />
+                  <span>Use Google Maps</span>
+                  <button id="ai-connected-maps-tip" type="button" class="info-tip" aria-label="About Use Google Maps">ⓘ</button>
+                </label>
+                <label id="ai-connected-search-row" class="check-row">
+                  <input id="ai-connected-search" type="checkbox" />
+                  <span id="ai-connected-search-label">Use Google Search</span>
+                  <button id="ai-connected-search-tip" type="button" class="info-tip" aria-label="About web search">ⓘ</button>
+                </label>
+              </div>
+              <div class="connected-controls">
+                <button id="btn-disconnect-ai" class="ghost-btn" type="button">Disconnect</button>
+              </div>
+            </div>
+          </section>
+
+          <section id="ai-connect-view">
+            <p class="section-desc">Connect an LLM key for planning, ordering, and nearby suggestions. Stored locally only.</p>
+            <form id="ai-form" class="firebase-form">
+              <div class="field">
+                <label for="ai-provider">Provider</label>
+                <select id="ai-provider" class="text-input">
+                  <option value="gemini">Gemini (Google)</option>
+                  <option value="claude">Claude (Anthropic)</option>
+                  <option value="openai">OpenAI-compatible</option>
+                </select>
+              </div>
+              <div id="ai-base-url-field" class="field hidden">
+                <label for="ai-base-url">Base URL *</label>
+                <input id="ai-base-url" class="text-input mono" type="url" placeholder="https://openrouter.ai/api/v1" />
+              </div>
+              <div class="field">
+                <label for="ai-api-key">API Key *</label>
+                <input id="ai-api-key" class="text-input mono" type="password" placeholder="AIza..." autocomplete="off" required />
+              </div>
+              <div id="ai-maps-grounding-wrap" class="check-group">
+                <label id="ai-maps-row" class="check-row">
+                  <input id="ai-maps-grounding" type="checkbox" checked />
+                  <span>Use Google Maps</span>
+                  <button id="ai-maps-tip" type="button" class="info-tip" aria-label="About Use Google Maps">ⓘ</button>
+                </label>
+                <label id="ai-search-row" class="check-row">
+                  <input id="ai-search-grounding" type="checkbox" />
+                  <span id="ai-search-label">Use Google Search</span>
+                  <button id="ai-search-tip" type="button" class="info-tip" aria-label="About web search">ⓘ</button>
+                </label>
+              </div>
+              <div id="ai-error" class="form-error hidden"></div>
+              <div class="form-actions"><button id="btn-ai-connect" type="submit" class="primary-btn">Connect</button></div>
+            </form>
+            <details id="ai-guide-gemini" class="setup-guide">
+              <summary>Gemini setup guide</summary>
+              <ol>
+                <li>Create an API key in <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.</li>
+                <li>Paste the key above — the default Flash model is selected automatically, and you can switch models after connecting.</li>
+                <li>Optionally restrict the key by HTTP referrer in Google Cloud; it stays in <code>localStorage</code> on this device only (never synced to Firebase or share links).</li>
+              </ol>
+            </details>
+            <details id="ai-guide-claude" class="setup-guide hidden">
+              <summary>Claude setup guide</summary>
+              <ol>
+                <li>Create an API key in <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic Console</a> (separate from a Claude Pro subscription).</li>
+                <li>Paste the key above — a default Claude model is picked automatically from <code>/v1/models</code>, and you can switch models after connecting.</li>
+                <li>Your key stays in <code>localStorage</code> on this device only (never synced to Firebase or share links).</li>
+              </ol>
+            </details>
+            <details id="ai-guide-openai" class="setup-guide hidden">
+              <summary>OpenAI-compatible setup guide</summary>
+              <ol>
+                <li>Use a browser CORS-enabled OpenAI-compatible endpoint such as <a href="https://openrouter.ai/" target="_blank" rel="noopener noreferrer">OpenRouter</a> (<code>https://openrouter.ai/api/v1</code>) — which lets you use <strong>ChatGPT (OpenAI GPT models)</strong>, Claude, Gemini, and more — or a local/custom proxy. Direct <code>api.openai.com</code> blocks browser CORS.</li>
+                <li>Paste your <strong>Base URL</strong> and <strong>API Key</strong> — a default model is picked automatically from <code>/models</code>, and you can switch models after connecting.</li>
+                <li>Your key stays in <code>localStorage</code> on this device only (never synced to Firebase or share links).</li>
+              </ol>
+            </details>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="ai-prompt-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ai-prompt-title">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2 id="ai-prompt-title">Suggest</h2>
+          <button class="icon-btn" type="button" data-close="ai-prompt-modal" aria-label="Close">✕</button>
+        </div>
+        <form id="ai-prompt-form" class="modal-body">
+          <p id="ai-prompt-desc" class="section-desc" style="margin:0"></p>
+          <div class="field">
+            <label for="ai-prompt-input" id="ai-prompt-label">Preferences</label>
+            <input id="ai-prompt-input" class="text-input" type="text" autocomplete="off" />
+          </div>
+          <div id="ai-prompt-error" class="form-error hidden"></div>
+          <div class="modal-footer">
+            <div class="spacer"></div>
+            <button type="button" class="ghost-btn" data-close="ai-prompt-modal">Cancel</button>
+            <button type="submit" id="btn-ai-prompt-go" class="primary-btn">✨ Suggest</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=6"></script>
+    <script type="module" src="./src/app.js?v=22"></script>
   </body>
 </html>

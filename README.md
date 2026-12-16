@@ -11,6 +11,7 @@ sync.
 - **Multi-Currency Expenses:** Track direct IOUs (*who owes whom*) optionally linked to a place, color-coded for the active user, with per-currency net balances (no hidden currency conversion) and one-click pairwise **Settle**.
 - **Desktop & Mobile Layout:** Collapsible, drag-to-resize sidebar on desktop and slide-up bottom sheet on mobile, with collapsible filter bars and a top-right menu (`☰`) for panel switching (`Plan` / `Expenses`), user name, database connection, and backup/import.
 - **Local & Live Sync:** Starts with a clean blank map in `localStorage`. Connect a Firebase Firestore database for real-time sync and share a one-click `#connect=...` invite link, or export/import Trip JSON and GeoJSON.
+- **Bring-Your-Own AI (Optional):** Connect your own **Gemini**, **Claude**, or **OpenAI-compatible** (e.g. OpenRouter for ChatGPT) API key (`☰` → `✨ AI`, stored strictly in `localStorage` on this device only) to plan Inbox places into groups, suggest visiting orders & times (`✨ Order`), or scout nearby activities as candidate pins (`✨ Nearby` / `✨ Explore`), with optional Google Maps & Web Search grounding.
 
 ## Structure
 
@@ -19,6 +20,7 @@ index.html          App layout and modals (MapLibre GL loaded via CDN)
 styles.css          Responsive desktop sidebar & mobile bottom-sheet styles
 src/
   app.js            UI controller, MapLibre map, gestures, and event wiring
+  ai.js             Optional BYO-LLM client (Gemini, Claude, OpenAI-compatible + grounding)
   storage.js        LocalStorage & Firebase Firestore adapters, invite links, JSON/GeoJSON I/O
   gmaps.js          Google Maps URL parser/links and Photon/Nominatim search
   expenses.js       Multi-currency formatting, default currency, and pairwise netting
