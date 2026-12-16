@@ -58,7 +58,7 @@ function normalizeTripData(data) {
 
   const places = Array.isArray(data.places)
     ? data.places
-        .filter((p) => p && Number.isFinite(+p.lat) && Number.isFinite(+p.lng))
+        .filter((p) => p && Number.isFinite(+p.lat) && Number.isFinite(+p.lng) && Math.abs(+p.lat) <= 90 && Math.abs(+p.lng) <= 180)
         .map((p, i) => {
           const gid = p.groupId !== undefined ? p.groupId : p.dayId;
           const ratings = {};
@@ -178,9 +178,9 @@ export class LocalStorageAdapter {
   constructor() {
     this._listeners = new Set();
     this._onStorage = (e) => {
-      if (e.key === LOCAL_TRIP_KEY && e.newValue) {
+      if (e.key === LOCAL_TRIP_KEY) {
         try {
-          const trip = normalizeTripData(JSON.parse(e.newValue));
+          const trip = e.newValue ? normalizeTripData(JSON.parse(e.newValue)) : createEmptyTrip();
           this._listeners.forEach((fn) => fn(trip));
         } catch {}
       }
@@ -232,17 +232,22 @@ export class FirebaseAdapter {
     this._docRef = fsMod.doc(fsMod.getFirestore(this._app), 'trips', this.tripId);
     this._setDoc = fsMod.setDoc;
 
-    const snap = await fsMod.getDoc(this._docRef);
-    const trip = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
-    if (!snap.exists()) await fsMod.setDoc(this._docRef, trip);
-    onUpdate(trip);
+    try {
+      const snap = await fsMod.getDoc(this._docRef);
+      const trip = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
+      if (!snap.exists()) await fsMod.setDoc(this._docRef, trip);
+      onUpdate(trip);
 
-    this._unsub = fsMod.onSnapshot(
-      this._docRef,
-      (docSnap) => { if (docSnap.exists()) onUpdate(normalizeTripData(docSnap.data())); },
-      (err) => console.error('Firestore live sync error:', err)
-    );
-    return trip;
+      this._unsub = fsMod.onSnapshot(
+        this._docRef,
+        (docSnap) => { if (docSnap.exists()) onUpdate(normalizeTripData(docSnap.data())); },
+        (err) => console.error('Firestore live sync error:', err)
+      );
+      return trip;
+    } catch (err) {
+      await this.disconnect();
+      throw err;
+    }
   }
 
   async save(trip) {

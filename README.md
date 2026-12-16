@@ -6,7 +6,7 @@ sync.
 
 ## Features
 
-- **Map & Places:** Full-viewport OpenStreetMap (Leaflet) map with color-coded icon + stop-number pins, pin dropping (`📍 Pin` or right-click), OpenStreetMap search (Photon/Nominatim), and Google Maps URL or `lat, lng` import.
+- **Map & Places:** Full-viewport OpenStreetMap vector map (MapLibre GL + OpenFreeMap with English labels and OSM raster fallback), color-coded icon + stop-number pins, pin dropping (`📍 Pin` or right-click), OpenStreetMap search (Photon/Nominatim), and Google Maps URL or `lat, lng` import.
 - **Flexible Groups:** Group places by day, neighborhood, or theme; drag cards to reorder; open any group as a multi-stop Google Maps route (`↗ Maps`); highlight date-named groups and pins automatically when matching today; rate spots `0–5★`.
 - **Multi-Currency Expenses:** Track direct IOUs (*who owes whom*) optionally linked to a place, color-coded for the active user, with per-currency net balances (no hidden currency conversion) and one-click pairwise **Settle**.
 - **Desktop & Mobile Layout:** Collapsible, drag-to-resize sidebar on desktop and slide-up bottom sheet on mobile, with collapsible filter bars and a top-right menu (`☰`) for panel switching (`Plan` / `Expenses`), user name, database connection, and backup/import.
@@ -15,10 +15,10 @@ sync.
 ## Structure
 
 ```text
-index.html          App layout and modals (Leaflet loaded via CDN)
+index.html          App layout and modals (MapLibre GL loaded via CDN)
 styles.css          Responsive desktop sidebar & mobile bottom-sheet styles
 src/
-  app.js            UI controller, Leaflet map, gestures, and event wiring
+  app.js            UI controller, MapLibre map, gestures, and event wiring
   storage.js        LocalStorage & Firebase Firestore adapters, invite links, JSON/GeoJSON I/O
   gmaps.js          Google Maps URL parser/links and Photon/Nominatim search
   expenses.js       Multi-currency formatting, default currency, and pairwise netting

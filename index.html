@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-    <link rel="stylesheet" href="./styles.css?v=2" />
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
+    <link rel="stylesheet" href="./styles.css?v=6" />
   </head>
   <body>
     <div id="app" class="app-shell">
@@ -19,7 +19,7 @@
                   <input id="smart-input" class="text-input input-with-clear" type="text" placeholder="Search or paste URL" aria-label="Search or paste URL" autocomplete="off" />
                   <button id="btn-clear-search" class="input-clear-btn hidden" type="button" title="Clear" aria-label="Clear search">✕</button>
                 </div>
-                <button id="btn-smart-add" class="accent-btn" title="Add">Add</button>
+                <button id="btn-smart-add" class="accent-btn" type="button" title="Add">Add</button>
                 <button id="btn-toggle-filters" class="filter-toggle-btn" type="button" title="Show filters" aria-label="Show filters" aria-pressed="false">
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4h12M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
                   <span id="filter-active-dot" class="filter-active-dot hidden"></span>
@@ -32,7 +32,7 @@
             <div id="plan-filters" class="hidden">
               <section class="groups-bar">
                 <div id="group-tabs" class="group-tabs" role="tablist"></div>
-                <button id="btn-add-group" class="add-group-btn" title="Add group">+ Group</button>
+                <button id="btn-add-group" class="add-group-btn" type="button" title="Add group">+ Group</button>
               </section>
               <section id="group-header" class="group-header hidden">
                 <div class="group-header-info">
@@ -42,7 +42,7 @@
                 <div class="group-header-meta">
                   <a id="btn-group-maps" class="mini-btn hidden" href="#" target="_blank" rel="noopener noreferrer" title="Open group route in Google Maps">↗ Maps</a>
                   <span class="group-header-sep" aria-hidden="true"></span>
-                  <button id="btn-delete-group" class="danger-link" title="Remove group">Remove</button>
+                  <button id="btn-delete-group" class="danger-link" type="button" title="Remove group">Remove</button>
                 </div>
               </section>
               <section id="category-bar" class="category-bar"></section>
@@ -70,15 +70,15 @@
         </aside>
 
         <section class="map-stage">
-          <button id="btn-drawer-handle" class="drawer-handle" title="Show planner (B) · Drag to resize" aria-label="Show planner" aria-expanded="false">
+          <button id="btn-drawer-handle" class="drawer-handle" type="button" title="Show planner (B) · Drag to resize" aria-label="Show planner" aria-expanded="false">
             <span id="drawer-handle-icon" class="drawer-handle-icon">›</span>
           </button>
 
           <div id="map" class="map-canvas"></div>
 
           <div class="map-toolbar">
-            <button id="btn-drop-pin" class="map-chip" title="Drop a pin on the map">📍 Pin</button>
-            <button id="btn-fit-bounds" class="map-chip" title="Fit pins">⤢ Fit</button>
+            <button id="btn-drop-pin" class="map-chip" type="button" title="Drop a pin on the map">📍 Pin</button>
+            <button id="btn-fit-bounds" class="map-chip" type="button" title="Fit pins">⤢ Fit</button>
             <div class="menu-anchor">
               <button id="btn-settings-menu" class="map-chip menu-trigger" type="button" title="Menu" aria-label="Menu" aria-expanded="false">
                 <span id="menu-connected-dot" class="status-dot hidden"></span>
@@ -108,7 +108,7 @@
           </div>
 
           <div id="drop-pin-banner" class="drop-pin-banner hidden">
-            Click map to place pin · <button id="btn-cancel-drop" class="banner-link">Cancel</button>
+            Click map to place pin · <button id="btn-cancel-drop" class="banner-link" type="button">Cancel</button>
           </div>
         </section>
       </main>
@@ -118,7 +118,7 @@
       <div class="modal-card">
         <div class="modal-header">
           <h2 id="place-modal-title">Add place</h2>
-          <button class="icon-btn" data-close="place-modal" aria-label="Close">✕</button>
+          <button class="icon-btn" type="button" data-close="place-modal" aria-label="Close">✕</button>
         </div>
         <form id="place-form" class="modal-body">
           <input type="hidden" id="place-id" />
@@ -132,8 +132,8 @@
             <div class="field field-sm"><label for="place-time">Time</label><input id="place-time" class="text-input" type="text" placeholder="09:30" /></div>
           </div>
           <div class="field-row">
-            <div class="field"><label for="place-lat">Lat *</label><input id="place-lat" class="text-input" type="number" step="any" required /></div>
-            <div class="field"><label for="place-lng">Lng *</label><input id="place-lng" class="text-input" type="number" step="any" required /></div>
+            <div class="field"><label for="place-lat">Lat *</label><input id="place-lat" class="text-input" type="number" step="any" min="-90" max="90" required /></div>
+            <div class="field"><label for="place-lng">Lng *</label><input id="place-lng" class="text-input" type="number" step="any" min="-180" max="180" required /></div>
           </div>
           <div class="field">
             <label for="place-url">URL</label>
@@ -157,7 +157,7 @@
       <div class="modal-card">
         <div class="modal-header">
           <h2 id="expense-modal-title">Add expense</h2>
-          <button class="icon-btn" data-close="expense-modal" aria-label="Close">✕</button>
+          <button class="icon-btn" type="button" data-close="expense-modal" aria-label="Close">✕</button>
         </div>
         <form id="expense-form" class="modal-body">
           <input type="hidden" id="expense-id" />
@@ -198,7 +198,7 @@
       <div class="modal-card modal-wide">
         <div class="modal-header">
           <h2 id="db-modal-title">Connect Database</h2>
-          <button class="icon-btn" data-close="db-modal" aria-label="Close">✕</button>
+          <button class="icon-btn" type="button" data-close="db-modal" aria-label="Close">✕</button>
         </div>
         <div class="modal-body">
           <section id="db-connected-view" class="hidden">
@@ -270,13 +270,13 @@ service cloud.firestore {
       <div class="modal-card modal-sm">
         <div class="modal-header">
           <h2 id="backup-modal-title">Backup</h2>
-          <button class="icon-btn" data-close="backup-modal" aria-label="Close">✕</button>
+          <button class="icon-btn" type="button" data-close="backup-modal" aria-label="Close">✕</button>
         </div>
         <div class="modal-body">
           <div class="backup-grid">
             <button id="btn-export-json" class="ghost-btn" type="button">⬇ JSON</button>
             <button id="btn-export-geojson" class="ghost-btn" type="button">⬇ GeoJSON</button>
-            <label class="ghost-btn file-btn">⬆ Import<input id="input-import-file" type="file" accept=".json,.geojson" hidden /></label>
+            <label class="ghost-btn file-btn">⬆ Import<input id="input-import-file" type="file" accept=".json,.geojson,application/json" hidden /></label>
             <button id="btn-clear-trip" class="danger-btn-outline" type="button" title="Clear locally saved trip in this browser">🗑 Clear local</button>
           </div>
         </div>
@@ -287,7 +287,7 @@ service cloud.firestore {
       <div class="modal-card modal-sm">
         <div class="modal-header">
           <h2 id="user-modal-title">What’s your name?</h2>
-          <button id="btn-user-modal-close" class="icon-btn" aria-label="Close">✕</button>
+          <button id="btn-user-modal-close" class="icon-btn" type="button" aria-label="Close">✕</button>
         </div>
         <form id="user-form" class="modal-body">
           <div class="field">
@@ -304,7 +304,7 @@ service cloud.firestore {
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-    <script type="module" src="./src/app.js?v=2"></script>
+    <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+    <script type="module" src="./src/app.js?v=6"></script>
   </body>
 </html>

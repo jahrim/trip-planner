@@ -58,7 +58,8 @@ const state = {
   draggedPlaceId: null,
 };
 
-let map = null, markersLayer = null, searchTimer = null, toastTimer = null, focusTimer = null;
+let map = null, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null;
+let searchSeq = 0, placeModalToken = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false;
 const markerById = new Map();
 
@@ -139,24 +140,69 @@ function getGroupMeta() {
 
 // ---------- Map & Panel Sizing ----------
 
-function initMap() {
-  if (typeof L === 'undefined') {
+const OPENFREEMAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const OSM_FALLBACK_STYLE = {
+  version: 8,
+  sources: {
+    osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, attribution: '&copy; OpenStreetMap contributors' },
+  },
+  layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
+};
+
+function englishOnlyStyle(style) {
+  for (const layer of style.layers || []) {
+    const tf = layer.layout?.['text-field'];
+    if (!tf) continue;
+    const raw = JSON.stringify(tf);
+    if (/name(:|_|$|")/.test(raw) && !/"(ref|housenumber)"/.test(raw)) {
+      layer.layout['text-field'] = [
+        'coalesce',
+        ['get', 'name:en'], ['get', 'name_en'], ['get', 'int_name'],
+        ['get', 'name:ja-Latn'], ['get', 'name:ja_rm'], ['get', 'name:latin'],
+        ['get', 'name'],
+      ];
+    }
+  }
+  return style;
+}
+
+async function loadEnglishMapStyle() {
+  try {
+    const opts = typeof AbortSignal?.timeout === 'function' ? { signal: AbortSignal.timeout(5000) } : {};
+    const res = await fetch(OPENFREEMAP_STYLE_URL, opts);
+    if (res.ok) return englishOnlyStyle(await res.json());
+  } catch {}
+  return OSM_FALLBACK_STYLE;
+}
+
+async function initMap() {
+  if (typeof maplibregl === 'undefined') {
     el.mapCanvas.innerHTML = '<div class="empty-state"><strong>Map library could not load</strong>Check your internet connection.</div>';
     return;
   }
-  map = L.map('map', { center: [20, 10], zoom: 2, zoomControl: false });
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    maxZoom: 19,
-  }).addTo(map);
-  markersLayer = L.layerGroup().addTo(map);
+  const style = await loadEnglishMapStyle();
+  map = new maplibregl.Map({
+    container: 'map',
+    style,
+    center: [10, 20],
+    zoom: 2,
+    dragRotate: false,
+    pitchWithRotate: false,
+    touchPitch: false,
+    attributionControl: { compact: true },
+  });
+  map.touchZoomRotate.disableRotation();
 
   map.on('click', (e) => {
-    if (!state.dropPinMode) return;
+    clearTimeout(focusTimer);
+    if (!state.dropPinMode || e.originalEvent?.target?.closest('.custom-pin-wrap, .maplibregl-popup, .maplibregl-ctrl')) return;
     setDropPinMode(false);
-    openAddAtCoords(e.latlng.lat, e.latlng.lng);
+    openAddAtCoords(e.lngLat.lat, e.lngLat.lng);
   });
-  map.on('contextmenu', (e) => openAddAtCoords(e.latlng.lat, e.latlng.lng));
+  map.on('contextmenu', (e) => {
+    if (document.body.classList.contains('resizing-sidebar') || e.originalEvent?.target?.closest('.custom-pin-wrap, .maplibregl-popup, .maplibregl-ctrl')) return;
+    openAddAtCoords(e.lngLat.lat, e.lngLat.lng);
+  });
 }
 
 function setDropPinMode(on) {
@@ -170,20 +216,23 @@ const getMapBias = () => (map && map.getZoom() >= 6 ? map.getCenter() : null);
 
 async function openAddAtCoords(lat, lng) {
   openPlaceModal({ lat: +lat.toFixed(6), lng: +lng.toFixed(6), groupId: activeGroupOrNull() });
+  const token = placeModalToken;
   const guessed = await reverseGeocode(lat, lng);
-  if (guessed && !el.placeName.value.trim() && !el.placeModal.classList.contains('hidden')) el.placeName.value = guessed;
+  if (token === placeModalToken && guessed && !el.placeName.value.trim() && !el.placeModal.classList.contains('hidden')) el.placeName.value = guessed;
 }
 
-function applySidebarWidth(px) {
+function applySidebarWidth(px, { persist = true } = {}) {
   const max = Math.max(MIN_SIDEBAR_W, Math.min(MAX_SIDEBAR_W, Math.floor((el.workspace?.clientWidth || window.innerWidth) - 220)));
-  state.sidebarWidth = clamp(px, MIN_SIDEBAR_W, max);
-  document.documentElement.style.setProperty('--sidebar-w', `${state.sidebarWidth}px`);
+  const clamped = clamp(px, MIN_SIDEBAR_W, max);
+  if (persist) state.sidebarWidth = clamped;
+  document.documentElement.style.setProperty('--sidebar-w', `${clamped}px`);
 }
 
-function applySheetHeight(px) {
+function applySheetHeight(px, { persist = true } = {}) {
   const max = Math.max(MIN_SHEET_H, Math.floor((el.workspace?.clientHeight || window.innerHeight) - 80));
-  state.sheetHeight = clamp(px, MIN_SHEET_H, max);
-  el.workspace?.style.setProperty('--sheet-h', `${state.sheetHeight}px`);
+  const clamped = clamp(px, MIN_SHEET_H, max);
+  if (persist) state.sheetHeight = clamped;
+  el.workspace?.style.setProperty('--sheet-h', `${clamped}px`);
 }
 
 function loadSavedPanelSizes() {
@@ -210,7 +259,10 @@ function setSidebarCollapsed(collapsed, { immediate = false } = {}) {
   el.drawerHandleIcon.textContent = collapsed ? '›' : '‹';
   el.btnDrawerHandle.title = `${collapsed ? 'Show' : 'Hide'} planner (B) · Drag to resize`;
   el.btnDrawerHandle.setAttribute('aria-label', collapsed ? 'Show planner' : 'Hide planner');
-  if (map && !immediate) setTimeout(() => map.invalidateSize(), 260);
+  if (map && !immediate) {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => map.resize(), 260);
+  }
 }
 
 function getRatingStats(place) {
@@ -226,10 +278,16 @@ function getRatingStats(place) {
   return { count, avg, formatted, myScore, tooltip };
 }
 
+function closeOtherPopups(keepId = null) {
+  for (const [id, entry] of markerById) {
+    if (id !== keepId && entry.popup.isOpen()) entry.popup.remove();
+  }
+}
+
 function renderMap() {
-  if (!map || !markersLayer) return;
+  if (!map) return;
   const reopenId = state.openPopupPlaceId;
-  markersLayer.clearLayers();
+  for (const { marker } of markerById.values()) marker.remove();
   markerById.clear();
 
   const { stopNumberById, todayGroupIds } = getGroupMeta();
@@ -242,7 +300,7 @@ function renderMap() {
     const stats = getRatingStats(place);
     const starDisplay = stats.myScore !== null ? stats.myScore : Math.round(stats.avg || 0);
     const starsHtml = [1, 2, 3, 4, 5]
-      .map((n) => `<button class="rate-star-btn ${n <= starDisplay ? 'filled' : ''}" data-score="${n}" title="Rate ${n}/5" aria-label="Rate ${n} out of 5">★</button>`)
+      .map((n) => `<button type="button" class="rate-star-btn ${n <= starDisplay ? 'filled' : ''}" data-score="${n}" title="Rate ${n}/5" aria-label="Rate ${n} out of 5">★</button>`)
       .join('');
 
     const popupHtml = `
@@ -256,45 +314,57 @@ function renderMap() {
           <button class="mini-btn popup-edit-btn" type="button">✎ Edit</button>
         </div>
         <div class="popup-rating hidden">
-          <button class="rate-zero-btn ${stats.myScore === 0 ? 'active' : ''}" data-score="0" title="Rate 0/5">0</button>
+          <button type="button" class="rate-zero-btn ${stats.myScore === 0 ? 'active' : ''}" data-score="0" title="Rate 0/5">0</button>
           ${starsHtml}
           <span class="popup-rating-avg">${stats.myScore !== null ? `Yours: ${stats.myScore}` : '0–5'}</span>
         </div>
       </div>`;
 
-    const icon = L.divIcon({
-      className: '',
-      html: `<div class="custom-pin-wrap ${isToday ? 'is-today' : ''}"><div class="custom-pin" style="background:${color}"><span class="custom-pin-inner">${esc(cat.icon)}</span></div>${stopNum ? `<span class="custom-pin-num">${esc(stopNum)}</span>` : ''}</div>`,
-      iconSize: [32, 32],
-      iconAnchor: [16, 32],
-      popupAnchor: [0, -32],
+    const pinEl = document.createElement('div');
+    pinEl.className = `custom-pin-wrap ${isToday ? 'is-today' : ''}`;
+    pinEl.innerHTML = `<div class="custom-pin" style="background:${color}"><span class="custom-pin-inner">${esc(cat.icon)}</span></div>${stopNum ? `<span class="custom-pin-num">${esc(stopNum)}</span>` : ''}`;
+
+    const popup = new maplibregl.Popup({ offset: [0, -34], maxWidth: '280px', focusAfterOpen: false }).setHTML(popupHtml);
+    popup.on('open', () => { state.openPopupPlaceId = place.id; });
+    popup.on('close', () => { if (state.openPopupPlaceId === place.id) state.openPopupPlaceId = null; });
+
+    const marker = new maplibregl.Marker({ element: pinEl, anchor: 'bottom' })
+      .setLngLat([place.lng, place.lat])
+      .setPopup(popup)
+      .addTo(map);
+    if (isToday) marker.getElement().style.zIndex = '10';
+
+    pinEl.addEventListener('click', () => {
+      clearTimeout(focusTimer);
+      state.selectedPlaceId = place.id;
+      highlightSelectedCard();
+      closeOtherPopups(place.id);
     });
-
-    const marker = L.marker([place.lat, place.lng], { icon, zIndexOffset: isToday ? 500 : 0 })
-      .bindPopup(popupHtml, { autoPanPaddingTopLeft: [16, 62] })
-      .addTo(markersLayer);
-
-    marker.on('click', () => { state.selectedPlaceId = place.id; highlightSelectedCard(); });
-    marker.on('popupopen', () => { state.openPopupPlaceId = place.id; });
-    marker.on('popupclose', () => { if (state.openPopupPlaceId === place.id) state.openPopupPlaceId = null; });
-    markerById.set(place.id, marker);
+    markerById.set(place.id, { marker, popup });
   }
 
   if (reopenId && markerById.has(reopenId)) {
     state.openPopupPlaceId = reopenId;
-    markerById.get(reopenId).openPopup();
+    const entry = markerById.get(reopenId);
+    if (!entry.popup.isOpen()) entry.marker.togglePopup();
   }
 }
+
+const getMapPadding = () => ({
+  top: 64,
+  bottom: isMobile() && !state.sidebarCollapsed ? (el.sidebar?.offsetHeight || 0) + 40 : 52,
+  left: 52,
+  right: 52,
+});
 
 function fitMapToVisible() {
   if (!map) return;
   const visible = getVisiblePlaces();
-  if (!visible.length) return map.setView([20, 10], 2);
-  if (visible.length === 1) return map.flyTo([visible[0].lat, visible[0].lng], 15, { duration: 0.6 });
-  const padB = isMobile() && !state.sidebarCollapsed ? (el.sidebar?.offsetHeight || 0) + 40 : 52;
-  map.fitBounds(L.latLngBounds(visible.map((p) => [p.lat, p.lng])), {
-    paddingTopLeft: [52, 64], paddingBottomRight: [52, padB], maxZoom: 15,
-  });
+  if (!visible.length) return map.jumpTo({ center: [10, 20], zoom: 2 });
+  if (visible.length === 1) return map.flyTo({ center: [visible[0].lng, visible[0].lat], zoom: 15, duration: 600, padding: getMapPadding() });
+  const bounds = new maplibregl.LngLatBounds();
+  for (const p of visible) bounds.extend([p.lng, p.lat]);
+  map.fitBounds(bounds, { padding: getMapPadding(), maxZoom: 15, duration: 500 });
 }
 
 function focusPlaceOnMap(placeId) {
@@ -302,11 +372,12 @@ function focusPlaceOnMap(placeId) {
   if (!place || !map) return;
   state.selectedPlaceId = placeId;
   highlightSelectedCard();
-  map.flyTo([place.lat, place.lng], Math.max(map.getZoom(), 14), { duration: 0.5 });
+  map.flyTo({ center: [place.lng, place.lat], zoom: Math.max(map.getZoom(), 14), duration: 500, padding: getMapPadding() });
   clearTimeout(focusTimer);
   focusTimer = setTimeout(() => {
-    const marker = markerById.get(placeId);
-    if (marker && !marker.isPopupOpen()) marker.openPopup();
+    closeOtherPopups(placeId);
+    const entry = markerById.get(placeId);
+    if (entry && !entry.popup.isOpen()) entry.marker.togglePopup();
   }, 260);
 }
 
@@ -603,6 +674,7 @@ function openExpenseModal(exp = {}) {
 }
 
 function openPlaceModal(p = {}) {
+  placeModalToken++;
   const isEdit = Boolean(p.id);
   el.placeModalTitle.textContent = isEdit ? 'Edit place' : 'Add place';
   el.placeId.value = p.id || '';
@@ -652,6 +724,8 @@ function hideSearchResults() {
 }
 
 function clearSearchInput() {
+  clearTimeout(searchTimer);
+  searchSeq++;
   el.smartInput.value = '';
   el.btnClearSearch.classList.add('hidden');
   state.searchFilter = '';
@@ -674,6 +748,8 @@ function renderSearchResults(results) {
 async function handleSmartAdd() {
   const val = el.smartInput.value.trim();
   if (!val) return;
+  clearTimeout(searchTimer);
+  const seq = ++searchSeq;
   showSmartFeedback('');
   hideSearchResults();
 
@@ -682,22 +758,25 @@ async function handleSmartAdd() {
     if (parsed.ok) {
       clearSearchInput();
       openPlaceModal({ name: parsed.name || '', lat: +parsed.lat.toFixed(6), lng: +parsed.lng.toFixed(6), sourceUrl: parsed.sourceUrl || '', groupId: activeGroupOrNull() });
-      if (map) map.flyTo([parsed.lat, parsed.lng], 15, { duration: 0.5 });
+      const token = placeModalToken;
+      if (map) map.flyTo({ center: [parsed.lng, parsed.lat], zoom: 15, duration: 500, padding: getMapPadding() });
       if (!parsed.name) {
         const guessed = await reverseGeocode(parsed.lat, parsed.lng);
-        if (guessed && !el.placeName.value.trim()) el.placeName.value = guessed;
+        if (token === placeModalToken && guessed && !el.placeName.value.trim() && !el.placeModal.classList.contains('hidden')) el.placeName.value = guessed;
       }
       return;
     }
     if (parsed.extractedQuery) {
       showSmartFeedback(parsed.reason, false);
       const results = await searchOsmPlaces(parsed.extractedQuery, getMapBias());
+      if (seq !== searchSeq) return;
       return results.length ? renderSearchResults(results) : showSmartFeedback(`No OpenStreetMap matches for "${parsed.extractedQuery}".`, true);
     }
     return showSmartFeedback(parsed.reason, !parsed.isShortLink);
   }
 
   const results = await searchOsmPlaces(val, getMapBias());
+  if (seq !== searchSeq) return;
   results.length ? renderSearchResults(results) : showSmartFeedback(`No OpenStreetMap matches for "${val}".`, true);
 }
 
@@ -724,7 +803,7 @@ function openDbModal() {
 }
 
 async function connectLocal() {
-  if (state.adapter) await state.adapter.disconnect();
+  if (state.adapter) { try { await state.adapter.disconnect(); } catch {} }
   state.connection = null;
   state.userName = getSavedUserName('local');
   saveConnection(null);
@@ -737,7 +816,7 @@ async function connectFirebase(config, tripId) {
   const cleanId = normalizeTripId(tripId);
   const next = new FirebaseAdapter(config, cleanId);
   await next.connect((trip) => { state.trip = trip; renderAll(); });
-  if (state.adapter) await state.adapter.disconnect();
+  if (state.adapter) { try { await state.adapter.disconnect(); } catch {} }
   state.adapter = next;
   state.connection = { provider: 'firebase', tripId: cleanId, config };
   const key = getTripUserKey(state.connection);
@@ -757,23 +836,32 @@ function downloadFile(filename, content, mime = 'application/json') {
 // ---------- Panel Resize & Gestures ----------
 
 function attachPanelResizeDrag(handleEl, onClick) {
-  let suppressClick = false, suppressTimer = null;
+  let ignoreClickUntil = 0, activePid = null;
+
+  // Keyboard activation (Enter/Space) goes through click; pointer taps run directly on pointerup
+  // so no drag, diagonal move, over-max drag, or pointercancel can ever leak a collapse click.
+  handleEl.addEventListener('keydown', () => { ignoreClickUntil = 0; });
   handleEl.addEventListener('click', (e) => {
-    if (suppressClick) { suppressClick = false; clearTimeout(suppressTimer); return e.preventDefault(); }
+    if (e.detail !== 0 || e.pointerType || performance.now() < ignoreClickUntil) return e.preventDefault();
     onClick();
   });
 
   handleEl.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.pointerType === 'mouse' && e.button !== 0) || activePid !== null) return;
+    activePid = e.pointerId;
+    ignoreClickUntil = performance.now() + 1000;
     const pid = e.pointerId, startX = e.clientX, startY = e.clientY, mobile = isMobile(), wasCollapsed = state.sidebarCollapsed;
     const rect = el.sidebar.getBoundingClientRect();
-    const startSize = wasCollapsed ? 0 : (mobile ? rect.height : rect.width);
-    let dragging = false, rafId = null;
+    const wsH = el.workspace?.clientHeight || window.innerHeight;
+    const startSize = wasCollapsed ? (mobile ? Math.max(0, wsH - startY) : 0) : (mobile ? rect.height : rect.width);
+    let dragging = false, moved = false, ended = false, rafId = null;
     try { handleEl.setPointerCapture(pid); } catch {}
 
     const onMove = (ev) => {
       if (ev.pointerId !== pid) return;
-      const delta = mobile ? -(ev.clientY - startY) : (ev.clientX - startX);
+      const dx = ev.clientX - startX, dy = ev.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) >= DRAG_THRESHOLD) moved = true;
+      const delta = mobile ? -dy : dx;
       if (!dragging) {
         if (wasCollapsed ? delta < DRAG_THRESHOLD : Math.abs(delta) < DRAG_THRESHOLD) return;
         dragging = true;
@@ -784,30 +872,45 @@ function attachPanelResizeDrag(handleEl, onClick) {
       if (mobile) applySheetHeight(startSize + delta);
       else {
         applySidebarWidth(startSize + delta);
-        if (map && rafId === null) rafId = requestAnimationFrame(() => { rafId = null; map.invalidateSize({ animate: false, pan: false }); });
+        if (map && rafId === null) rafId = requestAnimationFrame(() => { rafId = null; map.resize(); });
       }
     };
 
-    const onEnd = (ev) => {
-      if (ev.pointerId !== pid) return;
+    const finish = (ev) => {
+      if (ended || (ev.pointerId !== undefined && ev.pointerId !== pid)) return;
+      ended = true;
+      activePid = null;
+      ignoreClickUntil = performance.now() + 600;
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onEnd);
-      window.removeEventListener('pointercancel', onEnd);
-      try { handleEl.releasePointerCapture(pid); } catch {}
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      handleEl.removeEventListener('lostpointercapture', finish);
+      try { if (handleEl.hasPointerCapture?.(pid)) handleEl.releasePointerCapture(pid); } catch {}
       if (rafId !== null) cancelAnimationFrame(rafId);
-      if (!dragging) return;
-      document.body.classList.remove('resizing-sidebar');
-      handleEl.classList.remove('dragging');
-      savePanelSizes();
-      if (map && !mobile) map.invalidateSize({ animate: false, pan: false });
-      suppressClick = true;
-      clearTimeout(suppressTimer);
-      suppressTimer = setTimeout(() => { suppressClick = false; }, 350);
+
+      if (dragging) {
+        document.body.classList.remove('resizing-sidebar');
+        handleEl.classList.remove('dragging');
+        savePanelSizes();
+        if (map && !mobile) map.resize();
+        return;
+      }
+      if (ev.type === 'pointerup' && !moved) onClick();
     };
 
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onEnd);
-    window.addEventListener('pointercancel', onEnd);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    handleEl.addEventListener('lostpointercapture', finish);
+  });
+}
+
+function bindBackdropClose(modal, onClose) {
+  let downOnBackdrop = false;
+  modal.addEventListener('pointerdown', (e) => { downOnBackdrop = e.target === modal; });
+  modal.addEventListener('click', (e) => {
+    if (downOnBackdrop && e.target === modal) onClose();
+    downOnBackdrop = false;
   });
 }
 
@@ -817,44 +920,57 @@ function wireEvents() {
   attachPanelResizeDrag(el.btnDrawerHandle, () => setSidebarCollapsed(!state.sidebarCollapsed));
 
   const onViewportResize = () => {
-    if (Number.isFinite(state.sidebarWidth)) applySidebarWidth(state.sidebarWidth);
-    if (Number.isFinite(state.sheetHeight)) applySheetHeight(state.sheetHeight);
-    map?.invalidateSize({ animate: false, pan: false });
+    if (Number.isFinite(state.sidebarWidth)) applySidebarWidth(state.sidebarWidth, { persist: false });
+    if (Number.isFinite(state.sheetHeight)) applySheetHeight(state.sheetHeight, { persist: false });
+    map?.resize();
   };
   window.addEventListener('resize', onViewportResize);
   window.visualViewport?.addEventListener('resize', onViewportResize);
 
   // Swipe gestures on sidebar & collapsed map edge
-  let tx = null, ty = null, tScroll = null;
+  let tx = null, ty = null, tScroll = null, tStartScrollTop = 0;
   el.sidebar.addEventListener('touchstart', (e) => {
-    if (e.touches.length !== 1 || e.target.closest('.drawer-handle')) return;
+    if (document.body.classList.contains('resizing-sidebar') || e.touches.length !== 1 || e.target.closest('input, textarea, select, .search-dropdown, .group-tabs, .category-bar, .drawer-handle')) {
+      tx = ty = tScroll = null;
+      return;
+    }
     tx = e.touches[0].clientX; ty = e.touches[0].clientY;
     tScroll = e.target.closest('.places-list, .expenses-scroll');
+    tStartScrollTop = tScroll ? tScroll.scrollTop : 0;
   }, { passive: true });
+  el.sidebar.addEventListener('touchcancel', () => { tx = ty = tScroll = null; }, { passive: true });
   el.sidebar.addEventListener('touchend', (e) => {
     if (tx === null) return;
     const dx = e.changedTouches[0].clientX - tx, dy = e.changedTouches[0].clientY - ty;
-    tx = ty = null;
-    if (isMobile() ? (!tScroll || tScroll.scrollTop <= 2) && dy > 60 && Math.abs(dx) < 60 : dx < -65 && Math.abs(dy) < 50) {
+    const scrollEl = tScroll, startTop = tStartScrollTop;
+    tx = ty = tScroll = null;
+    if (isMobile()
+      ? (!scrollEl || (startTop <= 2 && scrollEl.scrollTop <= 2)) && dy > 70 && Math.abs(dx) < 50 && dy > Math.abs(dx) * 1.5
+      : dx < -65 && Math.abs(dy) < 50 && -dx > Math.abs(dy) * 1.5) {
       setSidebarCollapsed(true);
     }
-    tScroll = null;
   }, { passive: true });
 
   let ex = null, ey = null;
   el.mapStage.addEventListener('touchstart', (e) => {
-    if (!state.sidebarCollapsed || e.touches.length !== 1 || e.target.closest('.drawer-handle')) return;
+    if (!state.sidebarCollapsed || e.touches.length !== 1 || e.target.closest('.drawer-handle, .map-toolbar, .maplibregl-popup')) {
+      ex = ey = null;
+      return;
+    }
     const t = e.touches[0];
     if (isMobile() ? t.clientY >= window.innerHeight - 48 : t.clientX <= 36) { ex = t.clientX; ey = t.clientY; }
   }, { passive: true });
+  el.mapStage.addEventListener('touchcancel', () => { ex = ey = null; }, { passive: true });
   el.mapStage.addEventListener('touchend', (e) => {
     if (ex === null) return;
     const dx = e.changedTouches[0].clientX - ex, dy = e.changedTouches[0].clientY - ey;
     ex = ey = null;
-    if (isMobile() ? dy < -50 && Math.abs(dx) < 60 : dx > 55 && Math.abs(dy) < 50) setSidebarCollapsed(false);
+    if (isMobile() ? dy < -50 && Math.abs(dx) < 60 && -dy > Math.abs(dx) * 1.5 : dx > 55 && Math.abs(dy) < 50 && dx > Math.abs(dy) * 1.5) {
+      setSidebarCollapsed(false);
+    }
   }, { passive: true });
 
-  // Delegated popup actions (capture phase so Leaflet's Popup.disableClickPropagation cannot block it)
+  // Delegated popup actions (capture phase so map popup handlers cannot swallow clicks)
   el.mapCanvas.addEventListener('click', (e) => {
     const box = e.target.closest('.popup-box');
     const placeId = box?.dataset.placeId;
@@ -875,10 +991,15 @@ function wireEvents() {
   }, true);
 
   // Delegated list & bar clicks
+  el.groupTabs.addEventListener('mousedown', (e) => {
+    if (document.activeElement === el.groupNameInput && e.target.closest('.group-tab')) e.preventDefault();
+  });
   el.groupTabs.addEventListener('click', (e) => {
     const btn = e.target.closest('.group-tab');
     if (!btn) return;
-    state.activeGroupFilter = btn.dataset.groupFilter;
+    const next = btn.dataset.groupFilter;
+    if (document.activeElement === el.groupNameInput) el.groupNameInput.blur();
+    state.activeGroupFilter = next;
     renderAll();
     fitMapToVisible();
   });
@@ -894,14 +1015,18 @@ function wireEvents() {
     if (e.target.closest('button, a')) return;
     const card = e.target.closest('.place-card');
     if (!card) return;
-    focusPlaceOnMap(card.dataset.placeId);
     if (isMobile()) setSidebarCollapsed(true);
+    focusPlaceOnMap(card.dataset.placeId);
   });
 
   el.placesList.addEventListener('dragstart', (e) => {
     const card = e.target.closest('.place-card[draggable="true"]');
     if (!card) return;
     state.draggedPlaceId = card.dataset.placeId;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', state.draggedPlaceId);
+    }
     card.classList.add('dragging');
   });
   el.placesList.addEventListener('dragend', () => {
@@ -912,16 +1037,22 @@ function wireEvents() {
     const card = e.target.closest('.place-card[draggable="true"]');
     if (!card || !state.draggedPlaceId || state.draggedPlaceId === card.dataset.placeId) return;
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     card.classList.add('drag-over');
   });
-  el.placesList.addEventListener('dragleave', (e) => e.target.closest('.place-card')?.classList.remove('drag-over'));
+  el.placesList.addEventListener('dragleave', (e) => {
+    const card = e.target.closest('.place-card');
+    if (card && !card.contains(e.relatedTarget)) card.classList.remove('drag-over');
+  });
   el.placesList.addEventListener('drop', (e) => {
     const card = e.target.closest('.place-card[draggable="true"]');
     if (!card) return;
     e.preventDefault();
     card.classList.remove('drag-over');
-    if (state.draggedPlaceId && state.draggedPlaceId !== card.dataset.placeId) {
-      reorderPlaceBefore(state.activeGroupFilter, state.draggedPlaceId, card.dataset.placeId);
+    const draggedId = state.draggedPlaceId;
+    state.draggedPlaceId = null;
+    if (draggedId && draggedId !== card.dataset.placeId) {
+      reorderPlaceBefore(state.activeGroupFilter, draggedId, card.dataset.placeId);
     }
   });
 
@@ -937,8 +1068,8 @@ function wireEvents() {
     const pill = e.target.closest('.expense-place-pill');
     if (pill) {
       if (state.activeGroupFilter !== 'all' || state.activeCategoryFilter !== 'all' || state.searchFilter) { resetFilters(); renderAll(); }
-      focusPlaceOnMap(pill.dataset.placeId);
       if (isMobile()) setSidebarCollapsed(true);
+      focusPlaceOnMap(pill.dataset.placeId);
       return;
     }
     const card = e.target.closest('.expense-card');
@@ -961,13 +1092,13 @@ function wireEvents() {
     if (!item) return;
     clearSearchInput();
     openPlaceModal({ name: item.name, lat: +item.lat.toFixed(6), lng: +item.lng.toFixed(6), groupId: activeGroupOrNull() });
-    if (map) map.flyTo([item.lat, item.lng], 15, { duration: 0.5 });
+    if (map) map.flyTo({ center: [item.lng, item.lat], zoom: 15, duration: 500, padding: getMapPadding() });
   });
 
   // Menu popover & modals
   el.btnSettingsMenu.addEventListener('click', (e) => { e.stopPropagation(); setSettingsMenuOpen(el.settingsPopover.classList.contains('hidden')); });
-  el.tabPlan.addEventListener('click', () => { setActivePanel('plan'); setSettingsMenuOpen(false); });
-  el.tabExpenses.addEventListener('click', () => { setActivePanel('expenses'); setSettingsMenuOpen(false); });
+  el.tabPlan.addEventListener('click', () => { clearTimeout(focusTimer); setActivePanel('plan'); setSettingsMenuOpen(false); });
+  el.tabExpenses.addEventListener('click', () => { clearTimeout(focusTimer); setActivePanel('expenses'); setSettingsMenuOpen(false); });
   el.btnUser.addEventListener('click', () => { setSettingsMenuOpen(false); openUserModal(false); });
   el.btnConnectDb.addEventListener('click', () => { setSettingsMenuOpen(false); openDbModal(); });
   el.btnBackup.addEventListener('click', () => {
@@ -986,12 +1117,12 @@ function wireEvents() {
   });
   el.btnUserCancel.addEventListener('click', dismissUserModal);
   el.btnUserModalClose.addEventListener('click', dismissUserModal);
-  el.userModal.addEventListener('click', (e) => { if (e.target === el.userModal) dismissUserModal(); });
+  bindBackdropClose(el.userModal, dismissUserModal);
 
   el.btnAddExpense.addEventListener('click', () => openExpenseModal());
   el.expenseSort.addEventListener('change', () => { state.expenseSort = el.expenseSort.value === 'relevance' ? 'relevance' : 'insertion'; renderExpenses(); });
 
-  document.addEventListener('click', (e) => {
+  document.addEventListener('pointerdown', (e) => {
     if (!e.target.closest('.menu-anchor')) setSettingsMenuOpen(false);
     if (!e.target.closest('.add-panel')) hideSearchResults();
   });
@@ -1002,37 +1133,55 @@ function wireEvents() {
   el.btnClearSearch.addEventListener('click', () => { clearSearchInput(); el.smartInput.focus(); });
   el.smartInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); handleSmartAdd(); }
-    else if (e.key === 'Escape') { !el.searchResults.classList.contains('hidden') ? hideSearchResults() : el.smartInput.value && clearSearchInput(); }
+    else if (e.key === 'Escape') {
+      if (!el.searchResults.classList.contains('hidden')) { e.stopPropagation(); hideSearchResults(); }
+      else if (el.smartInput.value) { e.stopPropagation(); clearSearchInput(); }
+    }
   });
   el.smartInput.addEventListener('input', () => {
     showSmartFeedback('');
     const val = el.smartInput.value.trim();
     el.btnClearSearch.classList.toggle('hidden', !el.smartInput.value);
     clearTimeout(searchTimer);
+    const seq = ++searchSeq;
     const nextFilter = val && !isUrlOrCoords(val) ? val : '';
     if (state.searchFilter !== nextFilter) { state.searchFilter = nextFilter; renderPlacesList(); renderMap(); }
     if (!val || isUrlOrCoords(val) || val.length < 3 || getVisiblePlaces().length) return hideSearchResults();
     searchTimer = setTimeout(async () => {
       const results = await searchOsmPlaces(val, getMapBias());
-      if (el.smartInput.value.trim() === val && !getVisiblePlaces().length) renderSearchResults(results);
+      if (seq === searchSeq && el.smartInput.value.trim() === val && !getVisiblePlaces().length) renderSearchResults(results);
     }, 320);
   });
 
   // Groups
   el.btnAddGroup.addEventListener('click', () => {
-    const n = state.trip.groups.length + 1, id = uid('group');
-    commitTrip((t) => t.groups.push({ id, name: `Group ${n}`, color: pickNextGroupColor(t.groups) }));
+    const used = new Set(state.trip.groups.map((g) => g.name));
+    let n = state.trip.groups.length + 1;
+    while (used.has(`Group ${n}`)) n++;
+    const id = uid('group');
     state.activeGroupFilter = id;
-    renderAll();
+    commitTrip((t) => t.groups.push({ id, name: `Group ${n}`, color: pickNextGroupColor(t.groups) }));
     showToast(`Added Group ${n}`);
   });
   el.groupHeaderDot.addEventListener('click', () => {
     const gid = state.activeGroupFilter;
     commitTrip((t) => { const g = t.groups.find((x) => x.id === gid); if (g) g.color = GROUP_COLORS[(GROUP_COLORS.indexOf(g.color) + 1) % GROUP_COLORS.length]; });
   });
+  el.groupNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); el.groupNameInput.blur(); }
+    else if (e.key === 'Escape') {
+      e.stopPropagation();
+      const g = state.trip.groups.find((x) => x.id === state.activeGroupFilter);
+      if (g) el.groupNameInput.value = g.name;
+      el.groupNameInput.blur();
+    }
+  });
   el.groupNameInput.addEventListener('change', () => {
     const gid = state.activeGroupFilter, name = el.groupNameInput.value.trim();
-    if (name) commitTrip((t) => { const g = t.groups.find((x) => x.id === gid); if (g) g.name = name; });
+    const cur = state.trip.groups.find((x) => x.id === gid);
+    if (!cur) return;
+    if (!name) { el.groupNameInput.value = cur.name; return; }
+    if (name !== cur.name) commitTrip((t) => { const g = t.groups.find((x) => x.id === gid); if (g) g.name = name; });
   });
   el.btnDeleteGroup.addEventListener('click', () => {
     const gid = state.activeGroupFilter, group = state.trip.groups.find((g) => g.id === gid);
@@ -1051,17 +1200,19 @@ function wireEvents() {
   el.btnFitBounds.addEventListener('click', fitMapToVisible);
 
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => { const m = document.getElementById(b.dataset.close); if (m) closeModal(m); }));
-  [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach((m) => m.addEventListener('click', (e) => { if (e.target === m) closeModal(m); }));
+  [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach((m) => bindBackdropClose(m, () => closeModal(m)));
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach(closeModal);
       setSettingsMenuOpen(false);
       if (!el.userModal.classList.contains('hidden')) dismissUserModal();
+      closeOtherPopups();
       return setDropPinMode(false);
     }
-    const tag = document.activeElement?.tagName;
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+    const active = document.activeElement;
+    const tag = active?.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !active?.isContentEditable && !document.querySelector('.modal-backdrop:not(.hidden)') && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
       setSidebarCollapsed(!state.sidebarCollapsed);
     }
   });
@@ -1070,7 +1221,9 @@ function wireEvents() {
   el.placeForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const id = el.placeId.value, name = el.placeName.value.trim(), lat = parseFloat(el.placeLat.value), lng = parseFloat(el.placeLng.value);
-    if (!name || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (!name || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      return showToast('Enter a valid name and coordinates (lat -90..90, lng -180..180)');
+    }
     const fields = { name, lat, lng, groupId: el.placeGroup.value || null, category: el.placeCategory.value || 'sight', time: el.placeTime.value.trim(), sourceUrl: el.placeUrl.value.trim(), notes: el.placeNotes.value.trim() };
     let savedId = id;
     commitTrip((t) => {
@@ -1092,6 +1245,7 @@ function wireEvents() {
   el.btnDeletePlace.addEventListener('click', () => {
     const id = el.placeId.value;
     if (!id) return;
+    clearTimeout(focusTimer);
     commitTrip((t) => {
       t.places = t.places.filter((p) => p.id !== id);
       (t.expenses || []).forEach((x) => { if (x.placeId === id) x.placeId = null; });
@@ -1113,8 +1267,18 @@ function wireEvents() {
     e.preventDefault();
     el.expenseError.classList.add('hidden');
     const id = el.expenseId.value, from = el.expenseFrom.value.trim().slice(0, 30), to = el.expenseTo.value.trim().slice(0, 30), amount = parseFloat(el.expenseAmount.value);
-    const currency = normalizeCurrency(el.expenseCurrency.value === 'OTHER' ? el.expenseCurrencyCustom.value : el.expenseCurrency.value);
-    const err = !from || !to ? 'Enter both names.' : from.toLowerCase() === to.toLowerCase() ? '“Who owes” and “Owes whom” must be different.' : !(amount > 0) ? 'Amount must be greater than 0.' : '';
+    const isOtherCur = el.expenseCurrency.value === 'OTHER';
+    const rawCustomCur = el.expenseCurrencyCustom.value.trim();
+    const currency = normalizeCurrency(isOtherCur ? rawCustomCur : el.expenseCurrency.value);
+    const err = !from || !to
+      ? 'Enter both names.'
+      : from.toLowerCase() === to.toLowerCase()
+      ? '“Who owes” and “Owes whom” must be different.'
+      : !(amount > 0)
+      ? 'Amount must be greater than 0.'
+      : isOtherCur && !/^[A-Za-z]{2,4}$/.test(rawCustomCur)
+      ? 'Enter a 2–4 letter currency code (e.g. SGD).'
+      : '';
     if (err) { el.expenseError.textContent = err; el.expenseError.classList.remove('hidden'); return; }
 
     const fields = { from, to, amount, currency, placeId: el.expensePlace.value || null, note: el.expenseNote.value.trim() };
@@ -1161,27 +1325,37 @@ function wireEvents() {
     }
   });
 
+  const copyText = async (text, inputEl) => {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch {
+      inputEl?.select();
+      try { return document.execCommand('copy'); } catch { return false; }
+    }
+  };
+
   el.btnGenerateShare.addEventListener('click', async () => {
     if (!state.connection) return;
     const link = buildInviteUrl(state.connection);
     el.inviteLinkInput.value = link;
     el.clearDbForm.classList.add('hidden');
     el.shareLinkBox.classList.remove('hidden');
-    try { await navigator.clipboard.writeText(link); showToast('Share link copied!'); }
-    catch { el.inviteLinkInput.select(); showToast('Share link ready'); }
+    showToast((await copyText(link, el.inviteLinkInput)) ? 'Share link copied!' : 'Share link ready');
   });
 
   el.btnCopyInvite.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(el.inviteLinkInput.value); }
-    catch { el.inviteLinkInput.select(); document.execCommand('copy'); }
-    showToast('Invite link copied!');
+    showToast((await copyText(el.inviteLinkInput.value, el.inviteLinkInput)) ? 'Invite link copied!' : 'Select and copy the link');
   });
 
   el.btnDisconnectDb.addEventListener('click', async () => {
-    if (window.location.hash.startsWith('#connect=')) history.replaceState(null, '', window.location.pathname + window.location.search);
-    await connectLocal();
-    closeModal(el.dbModal);
-    showToast('Switched back to Local Mode');
+    el.btnDisconnectDb.disabled = true;
+    try {
+      if (window.location.hash.startsWith('#connect=')) history.replaceState(null, '', window.location.pathname + window.location.search);
+      await connectLocal();
+      closeModal(el.dbModal);
+      showToast('Switched back to Local Mode');
+    } finally {
+      el.btnDisconnectDb.disabled = false;
+    }
   });
 
   el.btnClearDb.addEventListener('click', () => {
@@ -1196,11 +1370,16 @@ function wireEvents() {
     e.preventDefault();
     const expected = el.clearDbTarget.textContent.trim();
     if (!state.connection || el.clearDbInput.value.trim() !== expected) return;
-    resetFilters();
-    const saved = await commitTrip((t) => Object.assign(t, createEmptyTrip()));
-    fitMapToVisible();
-    closeModal(el.dbModal);
-    if (saved) showToast(`Cleared "${expected}"`);
+    el.btnConfirmClearDb.disabled = true;
+    try {
+      resetFilters();
+      const saved = await commitTrip((t) => Object.assign(t, createEmptyTrip()));
+      fitMapToVisible();
+      closeModal(el.dbModal);
+      if (saved) showToast(`Cleared "${expected}"`);
+    } finally {
+      el.btnConfirmClearDb.disabled = el.clearDbInput.value.trim() !== expected;
+    }
   });
 
   // Backup modal (Export / Import / Clear local)
@@ -1266,24 +1445,26 @@ function wireEvents() {
 
 async function boot() {
   loadSavedPanelSizes();
-  initMap();
   wireEvents();
 
+  const mapReady = initMap().then(() => { renderMap(); fitMapToVisible(); });
   const invite = readInviteFromHash();
   if (invite) {
     try {
       await connectFirebase(invite.config, invite.tripId);
       history.replaceState(null, '', window.location.pathname + window.location.search);
-      return showToast(`Joined shared trip "${invite.tripId}"`);
+      showToast(`Joined shared trip "${invite.tripId}"`);
+      return await mapReady;
     }
     catch (err) { console.error('Invite link connect failed:', err); showToast('Could not connect via invite link — opened Local Mode'); }
   }
   const saved = getSavedConnection();
   if (saved) {
-    try { return await connectFirebase(saved.config, saved.tripId); }
+    try { await connectFirebase(saved.config, saved.tripId); return await mapReady; }
     catch (err) { console.error('Saved Firebase connect failed:', err); showToast('Could not reach Firebase — opened Local Mode'); }
   }
   await connectLocal();
+  await mapReady;
 }
 
 boot();
