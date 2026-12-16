@@ -1,18 +1,19 @@
 import {
-  parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode,
-} from './gmaps.js?v=24';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=24';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=24';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=24';
+  parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
+} from './gmaps.js?v=33';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=33';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=33';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=33';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=24';
+} from './storage.js?v=33';
 import {
-  getSavedAiConfig, saveAiConfig, fetchAvailableModels,
+  DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
+  fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=24';
+} from './ai.js?v=33';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -29,6 +30,9 @@ const cmpAlpha = (a, b) => String(a || '').localeCompare(String(b || ''), undefi
 const clamp = (v, min, max) => Math.max(min, Math.min(max, Math.round(v)));
 const isMobile = () => window.innerWidth <= MOBILE_BP;
 const uid = (p = 'p') => `${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+const mapById = (arr) => new Map(arr.map((x) => [x.id, x]));
+const clearAiCandidates = () => { state.aiCandidates = []; state.aiLatestBatchId = null; };
+const setErr = (node, msg = '') => { node.textContent = msg; node.classList.toggle('hidden', !msg); };
 
 function randomToken(len = 8) {
   const alpha = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -57,8 +61,12 @@ const state = {
   dropPinMode: false,
   aiConfig: getSavedAiConfig(),
   aiExploreMode: false,
+  aiRadiusKm: 2,
+  aiScoutSites: DEFAULT_SCOUT_SITES,
   aiCandidates: [],
+  aiLatestBatchId: null,
   aiClusterReview: null,
+  aiClusterMeta: null,
   aiFocusedClusterId: null,
   aiOrderReview: null,
   sidebarCollapsed: true,
@@ -71,9 +79,10 @@ const state = {
 let map = null, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null;
 let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
-let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null;
+let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null, aiTestAbort = null;
 const markerById = new Map();
 const candidateMarkerById = new Map();
+const runtimeModelErrors = new Map();
 
 function showToast(msg, ms = 2800) {
   el.toast.textContent = msg;
@@ -137,9 +146,8 @@ function resetTripViewState() {
   clearTimeout(focusTimer);
   resetFilters();
   clearAiReview();
-  state.aiCandidates = [];
-  state.selectedPlaceId = null;
-  state.openPopupPlaceId = null;
+  clearAiCandidates();
+  state.selectedPlaceId = state.openPopupPlaceId = null;
   setDropPinMode(false);
   setAiExploreMode(false);
   closeOtherPopups();
@@ -280,11 +288,20 @@ async function initMap() {
   });
 }
 
+function renderReasoningDetailsHtml(reasoning, thoughts, extraCls = '') {
+  if (!reasoning && !thoughts) return '';
+  return `<details class="ai-reasoning ${extraCls}"><summary>Model reasoning</summary>${reasoning ? `<p>${esc(reasoning)}</p>` : ''}${thoughts ? `<div class="ai-thoughts-block">${esc(thoughts)}</div>` : ''}</details>`;
+}
+
 function updateCandidatesBanner() {
   const n = state.aiCandidates.length;
   const show = n > 0 && !state.dropPinMode && !state.aiExploreMode;
   el.aiCandidatesBanner.classList.toggle('hidden', !show);
-  if (show) el.aiCandidatesText.textContent = `✨ ${n} suggestion${n === 1 ? '' : 's'} — click pins to review`;
+  if (!show) return;
+  const newCount = state.aiLatestBatchId ? state.aiCandidates.filter((c) => c.batchId === state.aiLatestBatchId).length : 0;
+  el.aiCandidatesText.textContent = newCount > 0 && newCount < n
+    ? `✨ ${n} suggestions (${newCount} new) — click pins to review`
+    : `✨ ${n} suggestion${n === 1 ? '' : 's'} — click pins to review`;
 }
 
 function setMapMode(kind, on) {
@@ -304,11 +321,15 @@ const setAiExploreMode = (on) => setMapMode('explore', on);
 
 const getMapBias = () => (map && map.getZoom() >= 6 ? map.getCenter() : null);
 
-async function openAddAtCoords(lat, lng) {
-  openPlaceModal({ lat: +lat.toFixed(6), lng: +lng.toFixed(6), groupId: activeGroupOrNull() });
+async function prefillPlaceName(lat, lng) {
   const token = placeModalToken;
   const guessed = await reverseGeocode(lat, lng);
   if (token === placeModalToken && guessed && !el.placeName.value.trim() && !el.placeModal.classList.contains('hidden')) el.placeName.value = guessed;
+}
+
+function openAddAtCoords(lat, lng) {
+  openPlaceModal({ lat: +lat.toFixed(6), lng: +lng.toFixed(6), groupId: activeGroupOrNull() });
+  prefillPlaceName(lat, lng);
 }
 
 function applySidebarWidth(px, { persist = true } = {}) {
@@ -392,8 +413,7 @@ function addMapPin(store, id, lngLat, { cls, color, icon, badge, zIndex, popupHt
 
 function renderAiPreviewRoutes() {
   if (!map || !map.isStyleLoaded()) return;
-  const features = [];
-  const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+  const features = [], placeById = mapById(state.trip.places);
   const pushLine = (pts, color, opacity) => {
     if (pts.length >= 2) features.push({ type: 'Feature', properties: { color, opacity }, geometry: { type: 'LineString', coordinates: pts.map((p) => [p.lng, p.lat]) } });
   };
@@ -485,17 +505,25 @@ function renderMap() {
     });
   }
 
+  const hasOlderBatches = Boolean(state.aiLatestBatchId && state.aiCandidates.some((c) => c.batchId && c.batchId !== state.aiLatestBatchId));
   for (const cand of state.aiCandidates) {
     const cat = getCategory(cand.category);
+    const isOlder = Boolean(state.aiLatestBatchId && cand.batchId && cand.batchId !== state.aiLatestBatchId);
     const dist = cand.distanceKm != null ? (cand.distanceKm < 1 ? `${Math.round(cand.distanceKm * 1000)}m away` : `${cand.distanceKm.toFixed(1)} km away`) : '';
-    const sub = ['Suggested', dist, cand.grounded ? 'Google Maps' : '', cand.groundedWeb ? 'Web' : ''].filter(Boolean).join(' · ');
+    const batchTag = hasOlderBatches ? (isOlder ? 'Earlier' : 'New') : 'Suggested';
+    const sub = [batchTag, dist, cand.grounded ? 'Google Maps' : '', cand.groundedWeb ? 'Web' : ''].filter(Boolean).join(' · ');
     addMapPin(candidateMarkerById, cand.id, [cand.lng, cand.lat], {
-      cls: 'custom-pin-wrap is-candidate', color: '#4f46e5', icon: cat.icon, badge: '✨', zIndex: '15',
+      cls: `custom-pin-wrap is-candidate${isOlder ? ' is-older' : ''}`,
+      color: isOlder ? '#818cf8' : '#4f46e5',
+      icon: cat.icon,
+      badge: '✨',
+      zIndex: isOlder ? '14' : '15',
       popupHtml: `
         <div class="popup-box" data-candidate-id="${esc(cand.id)}">
           <div class="popup-title">${cat.icon} ${esc(cand.name)}</div>
           <div class="popup-sub">${esc(sub)}</div>
           ${cand.notes ? `<div class="popup-notes">${esc(cand.notes)}</div>` : ''}
+          ${renderReasoningDetailsHtml(cand.batchReasoning, cand.batchThoughts, 'popup-reasoning')}
           <div class="popup-actions">
             <button class="mini-btn accept-btn cand-accept-btn" type="button">✓ Accept</button>
             <a class="mini-btn" href="${esc(buildGoogleMapsLink(cand))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
@@ -730,7 +758,7 @@ function renderExpenses() {
     return;
   }
 
-  const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+  const placeById = mapById(state.trip.places);
   const ordered = [...expenses].sort((a, b) => {
     if (Boolean(a.settled) !== Boolean(b.settled)) return a.settled ? 1 : -1;
     if (!a.settled && state.expenseSort === 'relevance') {
@@ -767,7 +795,7 @@ function renderFilterToggle() {
 }
 
 function renderAiReview() {
-  const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+  const placeById = mapById(state.trip.places);
 
   // Keep staged cluster review synced if places/groups changed remotely
   if (state.aiClusterReview) {
@@ -816,6 +844,7 @@ function renderAiReview() {
           <button type="button" class="mini-btn" data-ai-action="discard-review">Discard</button>
         </div>
       </div>
+      ${renderReasoningDetailsHtml(state.aiClusterMeta?.reasoning, state.aiClusterMeta?.thoughts)}
       ${state.aiClusterReview.map((c) => {
         const isExisting = Boolean(c.targetGroupId);
         const focused = state.aiFocusedClusterId === c.id;
@@ -855,6 +884,7 @@ function renderAiReview() {
         <button type="button" class="mini-btn accept-btn" data-ai-action="accept-order">✓ Accept</button>
       </div>
     </div>
+    ${renderReasoningDetailsHtml(ord.reasoning, ord.thoughts)}
     <div class="ai-cluster-card focused" style="border-left-color:${esc(group?.color || '#4f46e5')}">
       <div class="ai-cluster-top">
         <span class="group-dot" style="background:${esc(group?.color || '#4f46e5')}"></span>
@@ -956,7 +986,7 @@ function openExpenseModal(exp = {}) {
   el.expenseCurrencyCustom.value = isCommon ? '' : cur;
   el.expenseCurrencyCustomWrap.classList.toggle('hidden', isCommon);
   el.expenseNote.value = exp.note || '';
-  el.expenseError.classList.add('hidden');
+  setErr(el.expenseError);
 
   const people = getKnownPeople();
   el.expensePeopleChips.classList.toggle('hidden', !people.length);
@@ -1072,12 +1102,8 @@ async function handleSmartAdd() {
     if (parsed.ok) {
       clearSearchInput();
       openPlaceModal({ name: parsed.name || '', lat: +parsed.lat.toFixed(6), lng: +parsed.lng.toFixed(6), sourceUrl: parsed.sourceUrl || '', groupId: activeGroupOrNull() });
-      const token = placeModalToken;
       if (map) map.flyTo({ center: [parsed.lng, parsed.lat], zoom: 15, duration: 500, padding: getMapPadding() });
-      if (!parsed.name) {
-        const guessed = await reverseGeocode(parsed.lat, parsed.lng);
-        if (token === placeModalToken && guessed && !el.placeName.value.trim() && !el.placeModal.classList.contains('hidden')) el.placeName.value = guessed;
-      }
+      if (!parsed.name) prefillPlaceName(parsed.lat, parsed.lng);
       return;
     }
     if (parsed.extractedQuery) {
@@ -1097,7 +1123,7 @@ async function handleSmartAdd() {
 // ---------- Database Connection & Sharing ----------
 
 function openDbModal() {
-  el.fbError.classList.add('hidden');
+  setErr(el.fbError);
   el.shareLinkBox.classList.add('hidden');
   el.clearDbForm.classList.add('hidden');
   const fb = state.connection?.provider === 'firebase';
@@ -1175,8 +1201,7 @@ const GEMINI_MAPS_TIP = 'Grounds nearby suggestions in real Google Maps places a
 const GEMINI_SEARCH_TIP = 'Searches the live web (e.g. Klook, GetYourGuide, Viator, Atlas Obscura, Time Out, Tabelog) for activities and reviews. May use separate Gemini Search quota/billing and some older models cannot combine Search + Maps.';
 const CLAUDE_SEARCH_TIP = 'Uses Claude Web Search to scout live activities (e.g. Klook, GetYourGuide, Viator, Atlas Obscura, Time Out, Tabelog). Requires Web Search enabled in Anthropic Console and incurs per-search API fees.';
 
-const clearAiReview = () => { state.aiClusterReview = state.aiFocusedClusterId = state.aiOrderReview = null; };
-const aiCacheKey = (c) => `${c.provider}|${c.baseUrl}|${c.apiKey}`;
+const clearAiReview = () => { state.aiClusterReview = state.aiClusterMeta = state.aiFocusedClusterId = state.aiOrderReview = null; };
 
 function syncAiSearchCopy(provider, labelEl, tipEl, mapsTipEl) {
   const isClaude = provider === 'claude';
@@ -1207,33 +1232,68 @@ function updateAiConnectedMeta() {
   el.aiConnectedMeta.textContent = `(${label} · ${cfg.model || 'auto'})`;
 }
 
-function renderAiModelOptions(models, current) {
-  const list = models.includes(current) ? models : [current, ...models].filter(Boolean);
-  el.aiModelSelect.innerHTML = list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+function syncSelectedModelStatus(model, statuses = {}) {
+  const st = statuses?.[model];
+  setErr(el.aiModelError, st?.ok === false ? (st.error || 'This model is unavailable.') : '');
+}
+
+function setModelsCache(cache) {
+  aiModelsCache = cache;
+  saveModelsCache(cache);
+}
+
+function syncTestModelsBtn(models = [], statuses = {}) {
+  const { targets, singleOnly, isRetest } = state.aiConfig
+    ? getTestTargets(state.aiConfig, models, statuses)
+    : { targets: [], singleOnly: false, isRetest: false };
+  el.btnTestAiModels.disabled = !targets.length;
+  el.btnTestAiModels.textContent = isRetest ? 'Re-test' : 'Test';
+  el.aiTestTip.title = singleOnly
+    ? 'Tests the selected model with a 1-output-token ping (may incur costs). Results are saved locally and you can re-test anytime.'
+    : 'Tests each model that passed the free pre-check with a 1-output-token ping (may incur costs). Results are saved locally and you can re-test anytime.';
+}
+
+function renderAiModelOptions(models, current, statuses = {}) {
+  const merged = models.includes(current) ? models : [current, ...models].filter(Boolean);
+  const sorted = sortModelsByStatus(merged, statuses);
+  el.aiModelSelect.innerHTML = sorted.map((m) => {
+    const st = statuses[m];
+    const prefix = st?.ok === false ? '⚠️ ' : st?.tested && st?.ok ? '✓ ' : '';
+    return `<option value="${esc(m)}">${esc(prefix + m)}</option>`;
+  }).join('');
   el.aiModelSelect.value = current;
+  syncSelectedModelStatus(current, statuses);
+  syncTestModelsBtn(sorted, statuses);
 }
 
 async function loadAiModelsForModal(cfg) {
   const key = aiCacheKey(cfg);
-  if (aiModelsCache?.key === key) return renderAiModelOptions(aiModelsCache.models, cfg.model);
-  el.aiModelSelect.innerHTML = `<option value="${esc(cfg.model)}">${esc(cfg.model)} (loading…)</option>`;
+  if (aiModelsCache?.key !== key) aiModelsCache = getSavedModelsCache(cfg);
+  if (aiModelsCache?.key === key) return renderAiModelOptions(aiModelsCache.models, cfg.model, aiModelsCache.statuses);
+  el.aiModelSelect.innerHTML = `<option value="${esc(cfg.model)}">${esc(cfg.model)} (checking…)</option>`;
   el.aiModelSelect.disabled = true;
+  el.btnTestAiModels.disabled = true;
+  el.btnTestAiModels.textContent = 'Test';
   try {
-    const { models } = await fetchAvailableModels(cfg);
-    aiModelsCache = { key, models };
-    if (state.aiConfig && aiCacheKey(state.aiConfig) === key) renderAiModelOptions(models, state.aiConfig.model);
+    const { models, statuses } = await fetchAvailableModels(cfg);
+    for (const [k, errMsg] of runtimeModelErrors) {
+      if (k.startsWith(`${key}|`)) statuses[k.slice(key.length + 1)] = { ok: false, tested: true, precheckFailed: false, error: errMsg };
+    }
+    const sorted = sortModelsByStatus(models, statuses);
+    setModelsCache({ key, models: sorted, statuses });
+    if (state.aiConfig && aiCacheKey(state.aiConfig) === key) renderAiModelOptions(sorted, state.aiConfig.model, statuses);
   } catch (err) {
-    renderAiModelOptions([cfg.model], cfg.model);
-    el.aiModelError.textContent = err?.message || 'Could not load available models.';
-    el.aiModelError.classList.remove('hidden');
+    if (!state.aiConfig || aiCacheKey(state.aiConfig) !== key) return;
+    renderAiModelOptions([cfg.model], cfg.model, {});
+    setErr(el.aiModelError, err?.message || 'Could not load available models.');
   } finally {
     el.aiModelSelect.disabled = false;
   }
 }
 
 function openAiModal() {
-  el.aiError.classList.add('hidden');
-  el.aiModelError.classList.add('hidden');
+  setErr(el.aiError);
+  setErr(el.aiModelError);
   const cfg = state.aiConfig, connected = Boolean(cfg);
   el.aiModalTitle.textContent = connected ? 'AI' : 'Connect AI';
   el.aiConnectedView.classList.toggle('hidden', !connected);
@@ -1258,6 +1318,8 @@ function openAiModal() {
 function closeAiModal() {
   aiConnectAbort?.abort();
   aiConnectAbort = null;
+  aiTestAbort?.abort();
+  aiTestAbort = null;
   closeModal(el.aiModal);
 }
 
@@ -1271,6 +1333,10 @@ function closeAiPromptModal() {
   closeModal(el.aiPromptModal);
 }
 
+function getActiveChips(container) {
+  return [...container.querySelectorAll('.opt-chip.active')].map((b) => b.dataset.opt).filter(Boolean);
+}
+
 function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
   aiPromptContext = ctx;
   el.aiPromptTitle.textContent = title;
@@ -1278,7 +1344,30 @@ function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
   el.aiPromptLabel.textContent = label;
   el.aiPromptInput.value = '';
   el.aiPromptInput.placeholder = placeholder;
-  el.aiPromptError.classList.add('hidden');
+  const mode = ctx.mode;
+  el.aiOptNearby.classList.toggle('hidden', mode !== 'nearby');
+  el.aiOptCluster.classList.toggle('hidden', mode !== 'cluster');
+  el.aiOptOrder.classList.toggle('hidden', mode !== 'order');
+  el.aiPromptForm.querySelectorAll('.opt-chip.active').forEach((b) => b.classList.remove('active'));
+  if (mode === 'nearby') {
+    el.aiPromptRadius.value = String(state.aiRadiusKm);
+    const webOn = Boolean(state.aiConfig && (state.aiConfig.provider === 'gemini' || state.aiConfig.provider === 'claude') && state.aiConfig.searchGrounding);
+    el.aiNearbySitesField.classList.toggle('hidden', !webOn);
+    if (webOn) el.aiNearbySites.value = state.aiScoutSites;
+    if (!el.aiNearbyCats.childElementCount) {
+      el.aiNearbyCats.innerHTML = [...CATEGORIES].sort((a, b) => cmpAlpha(a.label, b.label))
+        .map((c) => `<button type="button" class="opt-chip" data-opt="${esc(c.id)}">${c.icon} ${esc(c.label)}</button>`).join('');
+    }
+  } else if (mode === 'cluster') {
+    el.aiClusterCount.value = '';
+    el.aiClusterReuseRow.classList.toggle('hidden', !state.trip.groups.length);
+    el.aiClusterReuse.checked = true;
+  } else if (mode === 'order') {
+    el.aiOrderStart.value = '';
+    el.aiOrderEnd.value = '';
+    el.aiOrderKeepTimes.checked = true;
+  }
+  setErr(el.aiPromptError);
   el.btnAiPromptGo.disabled = false;
   el.btnAiPromptGo.textContent = `✨ ${btnText}`;
   el.aiPromptModal.classList.remove('hidden');
@@ -1289,20 +1378,20 @@ function openClusterPrompt() {
   if (!state.aiConfig) return openAiModal();
   const n = state.trip.places.filter((p) => !p.groupId).length;
   if (!n) return showToast('No places in Inbox to plan');
-  showAiPrompt({ mode: 'cluster' }, { title: `Planning (${n})`, desc: 'Ask the connected model to suggest groups for places from your inbox.', label: 'Preferences', placeholder: 'e.g. 3 days by neighborhood, relaxed pace…', btnText: 'Plan' });
+  showAiPrompt({ mode: 'cluster' }, { title: `Planning (${n})`, desc: 'Ask the connected model to suggest groups for places from your inbox.', label: 'Custom prompt (optional)', placeholder: 'e.g. keep shrines in the morning, indoor spots together…', btnText: 'Plan' });
 }
 
 function openOrderGroupPrompt(groupId) {
   if (!state.aiConfig) return openAiModal();
   const group = state.trip.groups.find((g) => g.id === groupId);
   if (!group || getPlacesForGroup(group.id).length < 2) return showToast('Need at least 2 places in this group');
-  showAiPrompt({ mode: 'order', groupId }, { title: `Order "${group.name}"`, desc: 'Ask the connected model to suggest a visiting order for this group.', label: 'Preferences', placeholder: 'e.g. morning shrines, evening dinner…', btnText: 'Order' });
+  showAiPrompt({ mode: 'order', groupId }, { title: `Order "${group.name}"`, desc: 'Ask the connected model to suggest a visiting order for this group.', label: 'Custom prompt (optional)', placeholder: 'e.g. end near Shibuya for dinner…', btnText: 'Order' });
 }
 
 function openNearbyPrompt({ lat, lng, anchorName = '', targetGroupId = null }) {
   if (!state.aiConfig) return openAiModal();
   const ctx = { mode: 'nearby', lat, lng, anchorName, areaLabel: '', targetGroupId };
-  showAiPrompt(ctx, { title: anchorName ? `Near ${anchorName}` : 'Suggest nearby', desc: 'Ask the connected model to suggest new activities nearby.', label: 'Interests', placeholder: 'e.g. ramen, quiet shrines, coffee…', btnText: 'Suggest' });
+  showAiPrompt(ctx, { title: anchorName ? `Near ${anchorName}` : 'Suggest nearby', desc: 'Ask the connected model to suggest new activities nearby.', label: 'Custom prompt (optional)', placeholder: 'e.g. ramen, quiet spots, open late, kid-friendly…', btnText: 'Suggest' });
   reverseGeocode(lat, lng).then((area) => { if (aiPromptContext === ctx && area) ctx.areaLabel = area; }).catch(() => {});
 }
 
@@ -1363,6 +1452,7 @@ function acceptCandidate(candId) {
   const cand = state.aiCandidates.find((c) => c.id === candId);
   if (!cand) return;
   state.aiCandidates = state.aiCandidates.filter((c) => c.id !== candId);
+  if (!state.aiCandidates.length) state.aiLatestBatchId = null;
   const gid = cand.targetGroupId ?? activeGroupOrNull(), savedId = uid('p');
   commitTrip((t) => {
     const targetGid = gid && t.groups.some((g) => g.id === gid) ? gid : null;
@@ -1379,6 +1469,7 @@ function acceptCandidate(candId) {
 
 function declineCandidate(candId) {
   state.aiCandidates = state.aiCandidates.filter((c) => c.id !== candId);
+  if (!state.aiCandidates.length) state.aiLatestBatchId = null;
   if (state.openPopupPlaceId === candId) state.openPopupPlaceId = null;
   renderMap();
 }
@@ -1467,6 +1558,7 @@ function bindBackdropClose(modal, onClose) {
 // ---------- Event Wiring ----------
 
 function wireEvents() {
+  const on = (t, ev, fn, opts) => t.addEventListener(ev, fn, opts);
   attachPanelResizeDrag(el.btnDrawerHandle, () => setSidebarCollapsed(!state.sidebarCollapsed));
 
   const onViewportResize = () => {
@@ -1474,56 +1566,45 @@ function wireEvents() {
     if (Number.isFinite(state.sheetHeight)) applySheetHeight(state.sheetHeight, { persist: false });
     map?.resize();
   };
-  window.addEventListener('resize', onViewportResize);
-  window.visualViewport?.addEventListener('resize', onViewportResize);
+  on(window, 'resize', onViewportResize);
+  window.visualViewport && on(window.visualViewport, 'resize', onViewportResize);
 
   // Swipe gestures on sidebar & collapsed map edge
   let tx = null, ty = null, tScroll = null, tStartScrollTop = 0;
-  el.sidebar.addEventListener('touchstart', (e) => {
-    if (document.body.classList.contains('resizing-sidebar') || e.touches.length !== 1 || e.target.closest('input, textarea, select, .search-dropdown, .group-tabs, .category-bar, .drawer-handle')) {
-      tx = ty = tScroll = null;
-      return;
-    }
+  on(el.sidebar, 'touchstart', (e) => {
+    if (document.body.classList.contains('resizing-sidebar') || e.touches.length !== 1 || e.target.closest('input, textarea, select, .search-dropdown, .group-tabs, .category-bar, .drawer-handle')) { tx = ty = tScroll = null; return; }
     tx = e.touches[0].clientX; ty = e.touches[0].clientY;
     tScroll = e.target.closest('.places-list, .expenses-scroll, .ai-review-panel');
     tStartScrollTop = tScroll ? tScroll.scrollTop : 0;
   }, { passive: true });
-  el.sidebar.addEventListener('touchcancel', () => { tx = ty = tScroll = null; }, { passive: true });
-  el.sidebar.addEventListener('touchend', (e) => {
+  on(el.sidebar, 'touchcancel', () => { tx = ty = tScroll = null; }, { passive: true });
+  on(el.sidebar, 'touchend', (e) => {
     if (tx === null) return;
     const dx = e.changedTouches[0].clientX - tx, dy = e.changedTouches[0].clientY - ty;
     const scrollEl = tScroll, startTop = tStartScrollTop;
     tx = ty = tScroll = null;
     if (isMobile()
       ? (!scrollEl || (startTop <= 2 && scrollEl.scrollTop <= 2)) && dy > 70 && Math.abs(dx) < 50 && dy > Math.abs(dx) * 1.5
-      : dx < -65 && Math.abs(dy) < 50 && -dx > Math.abs(dy) * 1.5) {
-      setSidebarCollapsed(true);
-    }
+      : dx < -65 && Math.abs(dy) < 50 && -dx > Math.abs(dy) * 1.5) setSidebarCollapsed(true);
   }, { passive: true });
 
   let ex = null, ey = null;
-  el.mapStage.addEventListener('touchstart', (e) => {
-    if (!state.sidebarCollapsed || e.touches.length !== 1 || e.target.closest('.drawer-handle, .map-toolbar, .maplibregl-popup')) {
-      ex = ey = null;
-      return;
-    }
+  on(el.mapStage, 'touchstart', (e) => {
+    if (!state.sidebarCollapsed || e.touches.length !== 1 || e.target.closest('.drawer-handle, .map-toolbar, .maplibregl-popup')) { ex = ey = null; return; }
     const t = e.touches[0];
     if (isMobile() ? t.clientY >= window.innerHeight - 48 : t.clientX <= 36) { ex = t.clientX; ey = t.clientY; }
   }, { passive: true });
-  el.mapStage.addEventListener('touchcancel', () => { ex = ey = null; }, { passive: true });
-  el.mapStage.addEventListener('touchend', (e) => {
+  on(el.mapStage, 'touchcancel', () => { ex = ey = null; }, { passive: true });
+  on(el.mapStage, 'touchend', (e) => {
     if (ex === null) return;
     const dx = e.changedTouches[0].clientX - ex, dy = e.changedTouches[0].clientY - ey;
     ex = ey = null;
-    if (isMobile() ? dy < -50 && Math.abs(dx) < 60 && -dy > Math.abs(dx) * 1.5 : dx > 55 && Math.abs(dy) < 50 && dx > Math.abs(dy) * 1.5) {
-      setSidebarCollapsed(false);
-    }
+    if (isMobile() ? dy < -50 && Math.abs(dx) < 60 && -dy > Math.abs(dx) * 1.5 : dx > 55 && Math.abs(dy) < 50 && dx > Math.abs(dy) * 1.5) setSidebarCollapsed(false);
   }, { passive: true });
 
   // Delegated popup actions (capture phase so map popup handlers cannot swallow clicks)
-  el.mapCanvas.addEventListener('click', (e) => {
-    const box = e.target.closest('.popup-box');
-    const candId = box?.dataset.candidateId;
+  on(el.mapCanvas, 'click', (e) => {
+    const box = e.target.closest('.popup-box'), candId = box?.dataset.candidateId;
     if (candId) {
       if (e.target.closest('.cand-accept-btn')) return acceptCandidate(candId);
       if (e.target.closest('.cand-decline-btn')) return declineCandidate(candId);
@@ -1531,34 +1612,21 @@ function wireEvents() {
     }
     const placeId = box?.dataset.placeId;
     if (!placeId) return;
-    if (e.target.closest('.popup-vote-toggle')) {
-      box.querySelector('.popup-rating')?.classList.toggle('hidden');
-      return;
-    }
+    if (e.target.closest('.popup-vote-toggle')) return box.querySelector('.popup-rating')?.classList.toggle('hidden');
     const rateBtn = e.target.closest('.rate-zero-btn, .rate-star-btn');
-    if (rateBtn) {
-      setRating(placeId, +rateBtn.dataset.score);
-      return;
-    }
-    if (e.target.closest('.popup-edit-btn')) {
-      const target = state.trip.places.find((p) => p.id === placeId);
-      if (target) openPlaceModal(target);
-      return;
-    }
+    if (rateBtn) return setRating(placeId, +rateBtn.dataset.score);
+    const target = state.trip.places.find((p) => p.id === placeId);
+    if (!target) return;
+    if (e.target.closest('.popup-edit-btn')) return openPlaceModal(target);
     if (e.target.closest('.popup-nearby-btn')) {
-      const target = state.trip.places.find((p) => p.id === placeId);
-      if (target) {
-        closeOtherPopups();
-        openNearbyPrompt({ lat: target.lat, lng: target.lng, anchorName: target.name, targetGroupId: activeGroupOrNull() });
-      }
+      closeOtherPopups();
+      openNearbyPrompt({ lat: target.lat, lng: target.lng, anchorName: target.name, targetGroupId: activeGroupOrNull() });
     }
   }, true);
 
   // Delegated list & bar clicks
-  el.groupTabs.addEventListener('mousedown', (e) => {
-    if (document.activeElement === el.groupNameInput && e.target.closest('.group-tab')) e.preventDefault();
-  });
-  el.groupTabs.addEventListener('click', (e) => {
+  on(el.groupTabs, 'mousedown', (e) => { if (document.activeElement === el.groupNameInput && e.target.closest('.group-tab')) e.preventDefault(); });
+  on(el.groupTabs, 'click', (e) => {
     const btn = e.target.closest('.group-tab');
     if (!btn) return;
     const next = btn.dataset.groupFilter;
@@ -1569,14 +1637,12 @@ function wireEvents() {
     fitMapToVisible();
   });
 
-  el.categoryBar.addEventListener('click', (e) => {
+  on(el.categoryBar, 'click', (e) => {
     const btn = e.target.closest('.cat-chip');
-    if (!btn) return;
-    state.activeCategoryFilter = btn.dataset.cat;
-    renderAll();
+    if (btn) { state.activeCategoryFilter = btn.dataset.cat; renderAll(); }
   });
 
-  el.placesList.addEventListener('click', (e) => {
+  on(el.placesList, 'click', (e) => {
     if (e.target.closest('button, a')) return;
     const card = e.target.closest('.place-card');
     if (!card) return;
@@ -1584,54 +1650,47 @@ function wireEvents() {
     focusPlaceOnMap(card.dataset.placeId);
   });
 
-  el.placesList.addEventListener('dragstart', (e) => {
+  on(el.placesList, 'dragstart', (e) => {
     const card = e.target.closest('.place-card[draggable="true"]');
     if (!card) return;
     state.draggedPlaceId = card.dataset.placeId;
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', state.draggedPlaceId);
-    }
+    if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', state.draggedPlaceId); }
     card.classList.add('dragging');
   });
-  el.placesList.addEventListener('dragend', () => {
+  on(el.placesList, 'dragend', () => {
     state.draggedPlaceId = null;
     el.placesList.querySelectorAll('.dragging, .drag-over').forEach((c) => c.classList.remove('dragging', 'drag-over'));
   });
-  el.placesList.addEventListener('dragover', (e) => {
+  on(el.placesList, 'dragover', (e) => {
     const card = e.target.closest('.place-card[draggable="true"]');
     if (!card || !state.draggedPlaceId || state.draggedPlaceId === card.dataset.placeId) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     card.classList.add('drag-over');
   });
-  el.placesList.addEventListener('dragleave', (e) => {
+  on(el.placesList, 'dragleave', (e) => {
     const card = e.target.closest('.place-card');
     if (card && !card.contains(e.relatedTarget)) card.classList.remove('drag-over');
   });
-  el.placesList.addEventListener('drop', (e) => {
+  on(el.placesList, 'drop', (e) => {
     const card = e.target.closest('.place-card[draggable="true"]');
     if (!card) return;
     e.preventDefault();
     card.classList.remove('drag-over');
     const draggedId = state.draggedPlaceId;
     state.draggedPlaceId = null;
-    if (draggedId && draggedId !== card.dataset.placeId) {
-      reorderPlaceBefore(state.activeGroupFilter, draggedId, card.dataset.placeId);
-    }
+    if (draggedId && draggedId !== card.dataset.placeId) reorderPlaceBefore(state.activeGroupFilter, draggedId, card.dataset.placeId);
   });
 
-  el.expensesSummary.addEventListener('click', (e) => {
+  on(el.expensesSummary, 'click', (e) => {
     const btn = e.target.closest('.debt-settle-btn');
-    if (!btn) return;
-    settlePairExpenses(btn.dataset.from, btn.dataset.to, (btn.dataset.currencies || '').split(',').filter(Boolean), btn.dataset.summary || '');
+    if (btn) settlePairExpenses(btn.dataset.from, btn.dataset.to, (btn.dataset.currencies || '').split(',').filter(Boolean), btn.dataset.summary || '');
   });
 
-  el.expensesList.addEventListener('click', (e) => {
+  on(el.expensesList, 'click', (e) => {
     const settle = e.target.closest('.settle-btn');
     if (settle) {
-      const targetId = settle.dataset.expenseId;
-      const cur = (state.trip.expenses || []).find((i) => i.id === targetId);
+      const targetId = settle.dataset.expenseId, cur = (state.trip.expenses || []).find((i) => i.id === targetId);
       if (!cur) return;
       const nextSettled = !cur.settled;
       return commitTrip((t) => { const x = t.expenses?.find((i) => i.id === targetId); if (x) x.settled = nextSettled; });
@@ -1640,15 +1699,14 @@ function wireEvents() {
     if (pill) {
       if (state.activeGroupFilter !== 'all' || state.activeCategoryFilter !== 'all' || state.searchFilter) { resetFilters(); renderAll(); }
       if (isMobile()) setSidebarCollapsed(true);
-      focusPlaceOnMap(pill.dataset.placeId);
-      return;
+      return focusPlaceOnMap(pill.dataset.placeId);
     }
     const card = e.target.closest('.expense-card');
     const target = card && (state.trip.expenses || []).find((x) => x.id === card.dataset.expenseId);
     if (target) openExpenseModal(target);
   });
 
-  el.expensePeopleChips.addEventListener('click', (e) => {
+  on(el.expensePeopleChips, 'click', (e) => {
     const btn = e.target.closest('.person-chip');
     if (!btn) return;
     const target = activePersonInput || el.expenseFrom;
@@ -1657,9 +1715,8 @@ function wireEvents() {
     else el.expenseAmount.focus();
   });
 
-  el.searchResults.addEventListener('click', (e) => {
-    const btn = e.target.closest('.search-item');
-    const item = btn && lastSearchResults[+btn.dataset.idx];
+  on(el.searchResults, 'click', (e) => {
+    const btn = e.target.closest('.search-item'), item = btn && lastSearchResults[+btn.dataset.idx];
     if (!item) return;
     clearSearchInput();
     openPlaceModal({ name: item.name, lat: +item.lat.toFixed(6), lng: +item.lng.toFixed(6), groupId: activeGroupOrNull() });
@@ -1667,13 +1724,13 @@ function wireEvents() {
   });
 
   // Menu popover & modals
-  el.btnSettingsMenu.addEventListener('click', (e) => { e.stopPropagation(); setSettingsMenuOpen(el.settingsPopover.classList.contains('hidden')); });
-  el.tabPlan.addEventListener('click', () => { clearTimeout(focusTimer); setActivePanel('plan'); setSettingsMenuOpen(false); });
-  el.tabExpenses.addEventListener('click', () => { clearTimeout(focusTimer); setActivePanel('expenses'); setSettingsMenuOpen(false); });
-  el.btnUser.addEventListener('click', () => { setSettingsMenuOpen(false); openUserModal(false); });
-  el.btnConnectDb.addEventListener('click', () => { setSettingsMenuOpen(false); openDbModal(); });
-  el.btnConnectAi.addEventListener('click', () => { setSettingsMenuOpen(false); openAiModal(); });
-  el.btnBackup.addEventListener('click', () => {
+  on(el.btnSettingsMenu, 'click', (e) => { e.stopPropagation(); setSettingsMenuOpen(el.settingsPopover.classList.contains('hidden')); });
+  on(el.tabPlan, 'click', () => { clearTimeout(focusTimer); setActivePanel('plan'); setSettingsMenuOpen(false); });
+  on(el.tabExpenses, 'click', () => { clearTimeout(focusTimer); setActivePanel('expenses'); setSettingsMenuOpen(false); });
+  on(el.btnUser, 'click', () => { setSettingsMenuOpen(false); openUserModal(false); });
+  on(el.btnConnectDb, 'click', () => { setSettingsMenuOpen(false); openDbModal(); });
+  on(el.btnConnectAi, 'click', () => { setSettingsMenuOpen(false); openAiModal(); });
+  on(el.btnBackup, 'click', () => {
     setSettingsMenuOpen(false);
     const connected = Boolean(state.connection);
     el.btnClearTrip.disabled = connected;
@@ -1681,42 +1738,41 @@ function wireEvents() {
     el.backupModal.classList.remove('hidden');
   });
 
-  el.userForm.addEventListener('submit', (e) => {
+  on(el.userForm, 'submit', (e) => {
     e.preventDefault();
     state.userName = saveUserName(el.userNameInput.value, getTripUserKey(state.connection));
     closeModal(el.userModal);
     renderAll();
   });
-  el.btnUserCancel.addEventListener('click', dismissUserModal);
-  el.btnUserModalClose.addEventListener('click', dismissUserModal);
+  on(el.btnUserCancel, 'click', dismissUserModal);
+  on(el.btnUserModalClose, 'click', dismissUserModal);
   bindBackdropClose(el.userModal, dismissUserModal);
 
-  el.btnAddExpense.addEventListener('click', () => openExpenseModal());
-  el.expenseSort.addEventListener('change', () => { state.expenseSort = el.expenseSort.value === 'relevance' ? 'relevance' : 'insertion'; renderExpenses(); });
+  on(el.btnAddExpense, 'click', () => openExpenseModal());
+  on(el.expenseSort, 'change', () => { state.expenseSort = el.expenseSort.value === 'relevance' ? 'relevance' : 'insertion'; renderExpenses(); });
 
-  document.addEventListener('pointerdown', (e) => {
+  on(document, 'pointerdown', (e) => {
     if (!e.target.closest('.menu-anchor')) setSettingsMenuOpen(false);
     if (!e.target.closest('.add-panel')) hideSearchResults();
   });
 
   // Smart search / URL bar & filters
-  el.btnSmartAdd.addEventListener('click', handleSmartAdd);
-  el.btnToggleFilters.addEventListener('click', () => { state.filtersVisible = !state.filtersVisible; renderFilterToggle(); });
-  el.btnClearSearch.addEventListener('click', () => { clearSearchInput(); el.smartInput.focus(); });
-  el.smartInput.addEventListener('keydown', (e) => {
+  on(el.btnSmartAdd, 'click', handleSmartAdd);
+  on(el.btnToggleFilters, 'click', () => { state.filtersVisible = !state.filtersVisible; renderFilterToggle(); });
+  on(el.btnClearSearch, 'click', () => { clearSearchInput(); el.smartInput.focus(); });
+  on(el.smartInput, 'keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); handleSmartAdd(); }
     else if (e.key === 'Escape') {
       if (!el.searchResults.classList.contains('hidden')) { e.stopPropagation(); hideSearchResults(); }
       else if (el.smartInput.value) { e.stopPropagation(); clearSearchInput(); }
     }
   });
-  el.smartInput.addEventListener('input', () => {
+  on(el.smartInput, 'input', () => {
     showSmartFeedback('');
     const val = el.smartInput.value.trim();
     el.btnClearSearch.classList.toggle('hidden', !el.smartInput.value);
     clearTimeout(searchTimer);
-    const seq = ++searchSeq;
-    const nextFilter = val && !isUrlOrCoords(val) ? val : '';
+    const seq = ++searchSeq, nextFilter = val && !isUrlOrCoords(val) ? val : '';
     if (state.searchFilter !== nextFilter) { state.searchFilter = nextFilter; renderPlacesList(); renderMap(); }
     if (!val || isUrlOrCoords(val) || val.length < 3 || getVisiblePlaces().length) return hideSearchResults();
     searchTimer = setTimeout(async () => {
@@ -1726,7 +1782,7 @@ function wireEvents() {
   });
 
   // Groups
-  el.btnAddGroup.addEventListener('click', () => {
+  on(el.btnAddGroup, 'click', () => {
     const used = new Set(state.trip.groups.map((g) => g.name));
     let n = state.trip.groups.length + 1;
     while (used.has(`Group ${n}`)) n++;
@@ -1735,11 +1791,11 @@ function wireEvents() {
     commitTrip((t) => t.groups.push({ id, name: `Group ${n}`, color: pickNextGroupColor(t.groups) }));
     showToast(`Added Group ${n}`);
   });
-  el.groupHeaderDot.addEventListener('click', () => {
+  on(el.groupHeaderDot, 'click', () => {
     const gid = state.activeGroupFilter;
     commitTrip((t) => { const g = t.groups.find((x) => x.id === gid); if (g) g.color = GROUP_COLORS[(GROUP_COLORS.indexOf(g.color) + 1) % GROUP_COLORS.length]; });
   });
-  el.groupNameInput.addEventListener('keydown', (e) => {
+  on(el.groupNameInput, 'keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); el.groupNameInput.blur(); }
     else if (e.key === 'Escape') {
       e.stopPropagation();
@@ -1748,69 +1804,50 @@ function wireEvents() {
       el.groupNameInput.blur();
     }
   });
-  el.groupNameInput.addEventListener('change', () => {
-    const gid = state.activeGroupFilter, name = el.groupNameInput.value.trim();
-    const cur = state.trip.groups.find((x) => x.id === gid);
+  on(el.groupNameInput, 'change', () => {
+    const gid = state.activeGroupFilter, name = el.groupNameInput.value.trim(), cur = state.trip.groups.find((x) => x.id === gid);
     if (!cur) return;
     if (!name) { el.groupNameInput.value = cur.name; return; }
     if (name !== cur.name) commitTrip((t) => { const g = t.groups.find((x) => x.id === gid); if (g) g.name = name; });
   });
-  el.btnDeleteGroup.addEventListener('click', () => {
+  on(el.btnDeleteGroup, 'click', () => {
     const gid = state.activeGroupFilter, group = state.trip.groups.find((g) => g.id === gid);
     if (!group || !window.confirm(`Remove "${group.name}"? Its places will be moved to Inbox.`)) return;
     state.activeGroupFilter = 'all';
-    commitTrip((t) => {
-      t.groups = t.groups.filter((g) => g.id !== gid);
-      t.places.forEach((p) => { if (p.groupId === gid) p.groupId = null; });
-    });
+    commitTrip((t) => { t.groups = t.groups.filter((g) => g.id !== gid); t.places.forEach((p) => { if (p.groupId === gid) p.groupId = null; }); });
     showToast(`Removed ${group.name}`);
   });
 
-  // Map toolbar & global modals/keys
-  el.btnDropPin.addEventListener('click', () => setDropPinMode(!state.dropPinMode));
-  el.btnCancelDrop.addEventListener('click', () => setDropPinMode(false));
-  el.btnAiExplore.addEventListener('click', () => setAiExploreMode(!state.aiExploreMode));
-  el.btnCancelExplore.addEventListener('click', () => setAiExploreMode(false));
-  el.btnClearCandidates.addEventListener('click', () => { state.aiCandidates = []; closeOtherPopups(); renderMap(); });
-  el.btnFitBounds.addEventListener('click', fitMapToVisible);
+  // Map toolbar & AI triggers
+  on(el.btnDropPin, 'click', () => setDropPinMode(!state.dropPinMode));
+  on(el.btnCancelDrop, 'click', () => setDropPinMode(false));
+  on(el.btnAiExplore, 'click', () => setAiExploreMode(!state.aiExploreMode));
+  on(el.btnCancelExplore, 'click', () => setAiExploreMode(false));
+  on(el.btnClearCandidates, 'click', () => { clearAiCandidates(); closeOtherPopups(); renderMap(); });
+  on(el.btnFitBounds, 'click', fitMapToVisible);
+  on(el.btnAiPlan, 'click', () => { const gid = activeGroupOrNull(); gid ? openOrderGroupPrompt(gid) : openClusterPrompt(); });
+  on(el.btnAiOrderGroup, 'click', () => { const gid = activeGroupOrNull(); if (gid) openOrderGroupPrompt(gid); });
 
-  // AI Plan triggers & Review panel
-  el.btnAiPlan.addEventListener('click', () => {
-    const gid = activeGroupOrNull();
-    gid ? openOrderGroupPrompt(gid) : openClusterPrompt();
-  });
-  el.btnAiOrderGroup.addEventListener('click', () => {
-    const gid = activeGroupOrNull();
-    if (gid) openOrderGroupPrompt(gid);
-  });
-
-  el.aiReviewPanel.addEventListener('input', (e) => {
-    const inp = e.target.closest('.ai-cluster-name-input');
-    if (!inp || !state.aiClusterReview) return;
-    const c = state.aiClusterReview.find((x) => x.id === inp.dataset.clusterName);
+  on(el.aiReviewPanel, 'input', (e) => {
+    const inp = e.target.closest('.ai-cluster-name-input'), c = inp && state.aiClusterReview?.find((x) => x.id === inp.dataset.clusterName);
     if (c) c.name = inp.value;
   });
-  el.aiReviewPanel.addEventListener('change', (e) => {
+  on(el.aiReviewPanel, 'change', (e) => {
     const cb = e.target.closest('[data-ai-apply-times]');
-    if (!cb || !state.aiOrderReview) return;
-    state.aiOrderReview.applyTimes = cb.checked;
-    renderAiReview();
+    if (cb && state.aiOrderReview) { state.aiOrderReview.applyTimes = cb.checked; renderAiReview(); }
   });
-  el.aiReviewPanel.addEventListener('click', (e) => {
-    if (e.target.closest('.ai-cluster-name-input, .check-row')) return;
-    const actionBtn = e.target.closest('[data-ai-action]');
-    if (actionBtn) {
-      const act = actionBtn.dataset.aiAction;
-      if (act === 'accept-all-clusters') return acceptAllClusters();
-      if (act === 'accept-order') return acceptOrderReview();
-      if (act === 'discard-review') { clearAiReview(); return renderAll(); }
-    }
+  on(el.aiReviewPanel, 'click', (e) => {
+    if (e.target.closest('.ai-cluster-name-input, .check-row, .ai-reasoning')) return;
+    const act = e.target.closest('[data-ai-action]')?.dataset.aiAction;
+    if (act === 'accept-all-clusters') return acceptAllClusters();
+    if (act === 'accept-order') return acceptOrderReview();
+    if (act === 'discard-review') { clearAiReview(); return renderAll(); }
     const acceptBtn = e.target.closest('[data-accept-cluster]');
     if (acceptBtn) return acceptCluster(acceptBtn.dataset.acceptCluster);
     const declineBtn = e.target.closest('[data-decline-cluster]');
     if (declineBtn) return declineCluster(declineBtn.dataset.declineCluster);
     const focusBtn = e.target.closest('[data-focus-place]');
-    if (focusBtn) return focusPlaceOnMap(focusBtn.dataset.focusPlace);
+    if (focusBtn) { if (isMobile()) setSidebarCollapsed(true); return focusPlaceOnMap(focusBtn.dataset.focusPlace); }
 
     const card = e.target.closest('.ai-cluster-card[data-cluster-id]');
     if (card && state.aiClusterReview) {
@@ -1818,29 +1855,23 @@ function wireEvents() {
       state.aiFocusedClusterId = state.aiFocusedClusterId === cid ? null : cid;
       renderAiReview();
       renderMap();
-      if (state.aiFocusedClusterId) {
-        const c = state.aiClusterReview.find((x) => x.id === cid);
-        if (c) {
-          const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
-          const pts = [...(c.targetGroupId ? getPlacesForGroup(c.targetGroupId) : []), ...c.placeIds.map((id) => placeById.get(id)).filter(Boolean)];
-          fitMapToPoints(pts);
-        }
+      const c = state.aiFocusedClusterId && state.aiClusterReview.find((x) => x.id === cid);
+      if (c) {
+        const placeById = mapById(state.trip.places);
+        fitMapToPoints([...(c.targetGroupId ? getPlacesForGroup(c.targetGroupId) : []), ...c.placeIds.map((id) => placeById.get(id)).filter(Boolean)]);
       }
     }
   });
 
   // AI Connect & Prompt modals
-  el.aiModal.addEventListener('click', (e) => {
+  on(el.aiModal, 'click', (e) => {
     const tip = e.target.closest('.info-tip');
-    if (!tip) return;
-    e.preventDefault();
-    e.stopPropagation();
-    showToast(tip.title, 4800);
+    if (tip) { e.preventDefault(); e.stopPropagation(); showToast(tip.title, 4800); }
   });
-  el.aiProvider.addEventListener('change', syncAiProviderFields);
-  el.aiForm.addEventListener('submit', async (e) => {
+  on(el.aiProvider, 'change', syncAiProviderFields);
+  on(el.aiForm, 'submit', async (e) => {
     e.preventDefault();
-    el.aiError.classList.add('hidden');
+    setErr(el.aiError);
     el.btnAiConnect.disabled = true;
     el.btnAiConnect.textContent = 'Connecting…';
     aiConnectAbort?.abort();
@@ -1849,28 +1880,25 @@ function wireEvents() {
     try {
       const provider = ['gemini', 'claude', 'openai'].includes(el.aiProvider.value) ? el.aiProvider.value : 'gemini';
       const draft = {
-        provider,
-        apiKey: el.aiApiKey.value.trim(),
+        provider, apiKey: el.aiApiKey.value.trim(),
         baseUrl: provider === 'openai' ? el.aiBaseUrl.value.trim().replace(/\/+$/, '') : '',
         model: '',
         mapsGrounding: provider === 'gemini' ? el.aiMapsGrounding.checked : false,
         searchGrounding: (provider === 'gemini' || provider === 'claude') ? el.aiSearchGrounding.checked : false,
       };
-      const { models, recommended } = await fetchAvailableModels(draft, { signal: ctrl.signal });
+      const { models, recommended, statuses } = await fetchAvailableModels(draft, { signal: ctrl.signal });
       if (aiConnectAbort !== ctrl || ctrl.signal.aborted) return;
       if (!recommended) throw new Error('No compatible models were returned by this endpoint.');
       draft.model = recommended;
-      aiModelsCache = { key: aiCacheKey(draft), models };
+      setModelsCache({ key: aiCacheKey(draft), models, statuses });
       state.aiConfig = draft;
       saveAiConfig(draft);
       el.aiApiKey.value = '';
-      closeAiModal();
       renderAll();
+      openAiModal();
       showToast(`AI connected (${draft.model})`);
     } catch (err) {
-      if (err?.name === 'AbortError' || ctrl.signal.aborted) return;
-      el.aiError.textContent = err?.message || 'Could not connect to AI provider.';
-      el.aiError.classList.remove('hidden');
+      if (err?.name !== 'AbortError' && !ctrl.signal.aborted) setErr(el.aiError, err?.message || 'Could not connect to AI provider.');
     } finally {
       if (aiConnectAbort === ctrl) aiConnectAbort = null;
       el.btnAiConnect.disabled = false;
@@ -1878,58 +1906,124 @@ function wireEvents() {
     }
   });
 
-  el.aiModelSelect.addEventListener('change', () => {
-    if (!state.aiConfig) return;
+  on(el.aiModelSelect, 'change', () => {
     const nextModel = el.aiModelSelect.value;
-    if (!nextModel || nextModel === state.aiConfig.model) return;
-    state.aiConfig = { ...state.aiConfig, model: nextModel };
-    saveAiConfig(state.aiConfig);
-    updateAiConnectedMeta();
-    renderTopbar();
-    showToast(`Model set to ${nextModel}`);
+    if (!state.aiConfig || !nextModel) return;
+    const changed = nextModel !== state.aiConfig.model;
+    if (changed) {
+      state.aiConfig = { ...state.aiConfig, model: nextModel };
+      saveAiConfig(state.aiConfig);
+      updateAiConnectedMeta();
+      renderTopbar();
+    }
+    const statuses = aiModelsCache?.key === aiCacheKey(state.aiConfig) ? aiModelsCache.statuses : {};
+    syncSelectedModelStatus(nextModel, statuses);
+    if (aiModelsCache?.key === aiCacheKey(state.aiConfig)) syncTestModelsBtn(aiModelsCache.models, statuses);
+    if (changed && statuses?.[nextModel]?.ok !== false) showToast(`Model set to ${nextModel}`);
+  });
+
+  on(el.btnTestAiModels, 'click', async () => {
+    const cfg = state.aiConfig;
+    if (!cfg || !aiModelsCache || aiModelsCache.key !== aiCacheKey(cfg)) return;
+    const { targets, singleOnly, isRetest } = getTestTargets(cfg, aiModelsCache.models, aiModelsCache.statuses);
+    if (!targets.length) return;
+    const confirmMsg = singleOnly
+      ? `${isRetest ? 'Re-test' : 'Test'} "${targets[0]}" with a 1-output-token ping? This may incur costs. Results are saved locally.`
+      : `${isRetest ? 'Re-test' : 'Test'} ${targets.length} viable model${targets.length === 1 ? '' : 's'} with a 1-output-token ping each? This may incur costs. Results are saved locally.`;
+    if (!window.confirm(confirmMsg)) return;
+
+    aiTestAbort?.abort();
+    const ctrl = new AbortController();
+    aiTestAbort = ctrl;
+    el.aiModelSelect.disabled = true;
+    el.btnTestAiModels.disabled = true;
+    el.btnTestAiModels.textContent = 'Testing…';
+    try {
+      const res = await testModels(cfg, aiModelsCache.models, aiModelsCache.statuses, {
+        signal: ctrl.signal,
+        force: isRetest,
+        onProgress: (done, total) => { if (aiTestAbort === ctrl) el.btnTestAiModels.textContent = `Testing ${done}/${total}…`; },
+      });
+      if (!state.aiConfig || aiCacheKey(state.aiConfig) !== aiModelsCache.key) return;
+      setModelsCache({ key: aiModelsCache.key, models: res.models, statuses: res.statuses });
+      const cur = state.aiConfig.model;
+      const firstWorking = res.models.find((m) => res.statuses[m]?.ok);
+      if (res.statuses[cur]?.ok === false && firstWorking) {
+        state.aiConfig = { ...state.aiConfig, model: firstWorking };
+        saveAiConfig(state.aiConfig);
+        updateAiConnectedMeta();
+        renderTopbar();
+        renderAiModelOptions(res.models, firstWorking, res.statuses);
+        showToast(`Switched to ${firstWorking} (${cur} failed)`);
+      } else {
+        renderAiModelOptions(res.models, cur, res.statuses);
+        if (!ctrl.signal.aborted && res.testedCount) {
+          showToast(res.singleOnly
+            ? (res.statuses[cur]?.ok ? `${cur} works` : `${cur} failed`)
+            : `Tested ${res.testedCount} model${res.testedCount === 1 ? '' : 's'}: ${res.workingCount} working`);
+        }
+      }
+    } finally {
+      if (aiTestAbort === ctrl) aiTestAbort = null;
+      el.aiModelSelect.disabled = false;
+      if (state.aiConfig && aiModelsCache?.key === aiCacheKey(state.aiConfig)) {
+        syncTestModelsBtn(aiModelsCache.models, aiModelsCache.statuses);
+      }
+    }
   });
 
   const saveConnectedGrounding = () => {
     if (!state.aiConfig || !['gemini', 'claude'].includes(state.aiConfig.provider)) return;
-    state.aiConfig = {
-      ...state.aiConfig,
-      mapsGrounding: state.aiConfig.provider === 'gemini' ? el.aiConnectedGrounding.checked : false,
-      searchGrounding: el.aiConnectedSearch.checked,
-    };
+    state.aiConfig = { ...state.aiConfig, mapsGrounding: state.aiConfig.provider === 'gemini' ? el.aiConnectedGrounding.checked : false, searchGrounding: el.aiConnectedSearch.checked };
     saveAiConfig(state.aiConfig);
   };
-  el.aiConnectedGrounding.addEventListener('change', saveConnectedGrounding);
-  el.aiConnectedSearch.addEventListener('change', saveConnectedGrounding);
+  on(el.aiConnectedGrounding, 'change', saveConnectedGrounding);
+  on(el.aiConnectedSearch, 'change', saveConnectedGrounding);
 
-  el.btnDisconnectAi.addEventListener('click', () => {
+  on(el.btnDisconnectAi, 'click', () => {
     state.aiConfig = aiModelsCache = null;
     saveAiConfig(null);
     setAiExploreMode(false);
-    state.aiCandidates = [];
+    clearAiCandidates();
     clearAiReview();
-    closeModal(el.aiModal);
+    closeAiModal();
     renderAll();
     showToast('AI disconnected');
   });
 
-  el.aiPromptForm.addEventListener('submit', async (e) => {
+  on(el.aiPromptForm, 'click', (e) => { e.target.closest('.opt-chip')?.classList.toggle('active'); });
+  on(el.aiPromptForm, 'submit', async (e) => {
     e.preventDefault();
     if (!aiPromptContext || !state.aiConfig) return;
     const ctx = aiPromptContext, hint = el.aiPromptInput.value.trim(), seq = ++aiReqSeq;
+    let radiusKm = state.aiRadiusKm, constraints = {};
+    if (ctx.mode === 'nearby') {
+      const rawR = el.aiPromptRadius.value.trim();
+      radiusKm = rawR === '' ? 2 : parseFloat(rawR);
+      if (!Number.isFinite(radiusKm) || radiusKm < 0.2 || radiusKm > 50) return setErr(el.aiPromptError, 'Enter a radius between 0.2 and 50 km.');
+      state.aiRadiusKm = radiusKm;
+      const webOn = !el.aiNearbySitesField.classList.contains('hidden');
+      const sites = webOn ? el.aiNearbySites.value.trim() : state.aiScoutSites;
+      if (webOn) state.aiScoutSites = sites;
+      constraints = { categories: getActiveChips(el.aiNearbyCats), sites };
+    } else if (ctx.mode === 'cluster') {
+      const rawN = el.aiClusterCount.value.trim(), targetGroups = rawN === '' ? null : Number(rawN);
+      if (rawN !== '' && (!Number.isInteger(targetGroups) || targetGroups < 1 || targetGroups > 14)) return setErr(el.aiPromptError, 'Enter between 1 and 14 groups (or leave blank for Auto).');
+      constraints = { targetGroups, reuseExisting: el.aiClusterReuse.checked, styles: getActiveChips(el.aiClusterStyles) };
+    } else if (ctx.mode === 'order') {
+      constraints = { startTime: el.aiOrderStart.value.trim().slice(0, 10), endTime: el.aiOrderEnd.value.trim().slice(0, 10), keepExistingTimes: el.aiOrderKeepTimes.checked, priorities: getActiveChips(el.aiOrderPriorities) };
+    }
     aiPromptAbort?.abort();
     const ctrl = new AbortController();
     aiPromptAbort = ctrl;
-    el.aiPromptError.classList.add('hidden');
+    setErr(el.aiPromptError);
     el.btnAiPromptGo.disabled = true;
     el.btnAiPromptGo.textContent = 'Thinking…';
     try {
       if (ctx.mode === 'cluster') {
-        const clusters = await suggestInboxClusters(state.aiConfig, {
-          inboxPlaces: state.trip.places.filter((p) => !p.groupId),
-          existingGroups: state.trip.groups,
-          allPlaces: state.trip.places,
-          userHint: hint,
-          signal: ctrl.signal,
+        const { clusters, reasoning, thoughts } = await suggestInboxClusters(state.aiConfig, {
+          inboxPlaces: state.trip.places.filter((p) => !p.groupId), existingGroups: state.trip.groups,
+          allPlaces: state.trip.places, userHint: hint, constraints, signal: ctrl.signal,
         });
         if (seq !== aiReqSeq) return;
         const usedColors = state.trip.groups.map((g) => ({ color: g.color }));
@@ -1941,16 +2035,16 @@ function wireEvents() {
         });
         clearAiReview();
         state.aiClusterReview = colored;
+        state.aiClusterMeta = { reasoning, thoughts };
         closeAiPromptModal();
         setActivePanel('plan');
         renderAll();
-        const placeById = new Map(state.trip.places.map((p) => [p.id, p]));
+        const placeById = mapById(state.trip.places);
         fitMapToPoints(colored.flatMap((c) => c.placeIds.map((id) => placeById.get(id)).filter(Boolean)));
         showToast(`Proposed ${colored.length} group${colored.length === 1 ? '' : 's'}`);
       } else if (ctx.mode === 'order') {
-        const group = state.trip.groups.find((g) => g.id === ctx.groupId);
-        const groupPlaces = group ? getPlacesForGroup(group.id) : [];
-        const proposal = await suggestGroupOrder(state.aiConfig, { group, groupPlaces, userHint: hint, signal: ctrl.signal });
+        const group = state.trip.groups.find((g) => g.id === ctx.groupId), groupPlaces = group ? getPlacesForGroup(group.id) : [];
+        const proposal = await suggestGroupOrder(state.aiConfig, { group, groupPlaces, userHint: hint, constraints, signal: ctrl.signal });
         if (seq !== aiReqSeq) return;
         clearAiReview();
         state.aiOrderReview = { groupId: ctx.groupId, applyTimes: true, ...proposal };
@@ -1960,32 +2054,42 @@ function wireEvents() {
         fitMapToPoints(groupPlaces);
         showToast('Proposed visiting order');
       } else if (ctx.mode === 'nearby') {
-        const { candidates } = await suggestNearbyPlaces(state.aiConfig, {
+        const { candidates, reasoning, thoughts } = await suggestNearbyPlaces(state.aiConfig, {
           lat: ctx.lat, lng: ctx.lng, areaLabel: ctx.areaLabel, anchorName: ctx.anchorName,
-          existingPlaces: [...state.trip.places, ...state.aiCandidates], interests: hint,
-          signal: ctrl.signal,
+          existingPlaces: [...state.trip.places, ...state.aiCandidates], interests: hint, radiusKm, constraints, signal: ctrl.signal,
         });
         if (seq !== aiReqSeq) return;
-        const tagged = candidates.map((c) => ({ ...c, targetGroupId: ctx.targetGroupId }));
+        const batchId = uid('batch');
+        state.aiLatestBatchId = batchId;
+        const tagged = candidates.map((c) => ({ ...c, batchId, targetGroupId: ctx.targetGroupId, batchReasoning: reasoning, batchThoughts: thoughts }));
         state.aiCandidates = [...state.aiCandidates, ...tagged];
         closeAiPromptModal();
         if (isMobile()) setSidebarCollapsed(true);
         renderMap();
         fitMapToPoints([{ lat: ctx.lat, lng: ctx.lng }, ...tagged]);
-        showToast(`Added ${tagged.length} suggestion${tagged.length === 1 ? '' : 's'} — click pins to review`);
+        showToast(`Added ${tagged.length} new suggestion${tagged.length === 1 ? '' : 's'} — click pins to review`);
       }
     } catch (err) {
       if (seq !== aiReqSeq || err?.name === 'AbortError' || ctrl.signal.aborted) return;
-      el.aiPromptError.textContent = err?.message || 'AI request failed.';
-      el.aiPromptError.classList.remove('hidden');
+      const msg = err?.message || 'AI request failed.';
+      if ([400, 403, 404, 429].includes(err?.status) && state.aiConfig) {
+        const ck = aiCacheKey(state.aiConfig);
+        runtimeModelErrors.set(`${ck}|${state.aiConfig.model}`, msg);
+        if (aiModelsCache?.key !== ck) aiModelsCache = getSavedModelsCache(state.aiConfig);
+        if (aiModelsCache?.key === ck) {
+          const nextStatuses = { ...aiModelsCache.statuses, [state.aiConfig.model]: { ok: false, tested: true, precheckFailed: false, error: msg } };
+          setModelsCache({ key: ck, models: sortModelsByStatus(aiModelsCache.models, nextStatuses), statuses: nextStatuses });
+        }
+      }
+      setErr(el.aiPromptError, msg);
       el.btnAiPromptGo.disabled = false;
-      el.btnAiPromptGo.textContent = `✨ ${ctx.mode === 'cluster' ? 'Plan' : ctx.mode === 'order' ? 'Order' : 'Suggest'}`;
+      el.btnAiPromptGo.textContent = `✨ ${{ cluster: 'Plan', order: 'Order', nearby: 'Suggest' }[ctx.mode]}`;
     } finally {
       if (aiPromptAbort === ctrl) aiPromptAbort = null;
     }
   });
 
-  document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('[data-close]').forEach((b) => on(b, 'click', () => {
     const id = b.dataset.close;
     if (id === 'ai-prompt-modal') return closeAiPromptModal();
     if (id === 'ai-modal') return closeAiModal();
@@ -1996,7 +2100,7 @@ function wireEvents() {
   bindBackdropClose(el.aiModal, closeAiModal);
   bindBackdropClose(el.aiPromptModal, closeAiPromptModal);
 
-  document.addEventListener('keydown', (e) => {
+  on(document, 'keydown', (e) => {
     if (e.key === 'Escape') {
       [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach(closeModal);
       if (!el.aiModal.classList.contains('hidden')) closeAiModal();
@@ -2007,20 +2111,18 @@ function wireEvents() {
       setAiExploreMode(false);
       return setDropPinMode(false);
     }
-    const active = document.activeElement;
-    const tag = active?.tagName;
+    const active = document.activeElement, tag = active?.tagName;
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !active?.isContentEditable && !document.querySelector('.modal-backdrop:not(.hidden)') && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
       setSidebarCollapsed(!state.sidebarCollapsed);
     }
   });
 
   // Place modal submit & delete
-  el.placeForm.addEventListener('submit', (e) => {
+  on(el.placeForm, 'submit', (e) => {
     e.preventDefault();
+    if (!state.adapter) return showToast('Still connecting — try again in a moment');
     const id = el.placeId.value, name = el.placeName.value.trim(), lat = parseFloat(el.placeLat.value), lng = parseFloat(el.placeLng.value);
-    if (!name || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
-      return showToast('Enter a valid name and coordinates (lat -90..90, lng -180..180)');
-    }
+    if (!name || !validCoords(lat, lng)) return showToast('Enter a valid name and coordinates (lat -90..90, lng -180..180)');
     const fields = { name, lat, lng, groupId: el.placeGroup.value || null, category: el.placeCategory.value || 'sight', time: el.placeTime.value.trim(), sourceUrl: el.placeUrl.value.trim(), notes: el.placeNotes.value.trim() };
     const savedId = id || uid('p');
     commitTrip((t) => {
@@ -2039,44 +2141,36 @@ function wireEvents() {
     showToast(id ? 'Place updated' : `Added "${name}"`);
   });
 
-  el.btnDeletePlace.addEventListener('click', () => {
+  on(el.btnDeletePlace, 'click', () => {
     const id = el.placeId.value;
     if (!id) return;
     clearTimeout(focusTimer);
-    commitTrip((t) => {
-      t.places = t.places.filter((p) => p.id !== id);
-      (t.expenses || []).forEach((x) => { if (x.placeId === id) x.placeId = null; });
-    });
+    commitTrip((t) => { t.places = t.places.filter((p) => p.id !== id); (t.expenses || []).forEach((x) => { if (x.placeId === id) x.placeId = null; }); });
     closeModal(el.placeModal);
     showToast('Place removed');
   });
 
   // Expense modal submit & delete
-  el.expenseFrom.addEventListener('focus', () => { activePersonInput = el.expenseFrom; });
-  el.expenseTo.addEventListener('focus', () => { activePersonInput = el.expenseTo; });
-  el.expenseCurrency.addEventListener('change', () => {
+  on(el.expenseFrom, 'focus', () => { activePersonInput = el.expenseFrom; });
+  on(el.expenseTo, 'focus', () => { activePersonInput = el.expenseTo; });
+  on(el.expenseCurrency, 'change', () => {
     const other = el.expenseCurrency.value === 'OTHER';
     el.expenseCurrencyCustomWrap.classList.toggle('hidden', !other);
     if (other) el.expenseCurrencyCustom.focus();
   });
 
-  el.expenseForm.addEventListener('submit', (e) => {
+  on(el.expenseForm, 'submit', (e) => {
     e.preventDefault();
-    el.expenseError.classList.add('hidden');
+    if (!state.adapter) return showToast('Still connecting — try again in a moment');
+    setErr(el.expenseError);
     const id = el.expenseId.value, from = el.expenseFrom.value.trim().slice(0, 30), to = el.expenseTo.value.trim().slice(0, 30), amount = parseFloat(el.expenseAmount.value);
-    const isOtherCur = el.expenseCurrency.value === 'OTHER';
-    const rawCustomCur = el.expenseCurrencyCustom.value.trim();
+    const isOtherCur = el.expenseCurrency.value === 'OTHER', rawCustomCur = el.expenseCurrencyCustom.value.trim();
     const currency = normalizeCurrency(isOtherCur ? rawCustomCur : el.expenseCurrency.value);
-    const err = !from || !to
-      ? 'Enter both names.'
-      : from.toLowerCase() === to.toLowerCase()
-      ? '“Who owes” and “Owes whom” must be different.'
-      : !(amount > 0)
-      ? 'Amount must be greater than 0.'
-      : isOtherCur && !/^[A-Za-z]{2,4}$/.test(rawCustomCur)
-      ? 'Enter a 2–4 letter currency code (e.g. SGD).'
-      : '';
-    if (err) { el.expenseError.textContent = err; el.expenseError.classList.remove('hidden'); return; }
+    const err = !from || !to ? 'Enter both names.'
+      : from.toLowerCase() === to.toLowerCase() ? '“Who owes” and “Owes whom” must be different.'
+      : !(amount > 0) ? 'Amount must be greater than 0.'
+      : isOtherCur && !/^[A-Za-z]{2,4}$/.test(rawCustomCur) ? 'Enter a 2–4 letter currency code (e.g. SGD).' : '';
+    if (err) return setErr(el.expenseError, err);
 
     const fields = { from, to, amount, currency, placeId: el.expensePlace.value || null, note: el.expenseNote.value.trim() };
     const newExpId = id || uid('e'), createdAt = Date.now();
@@ -2090,7 +2184,7 @@ function wireEvents() {
     showToast(id ? 'Expense updated' : 'Expense added');
   });
 
-  el.btnDeleteExpense.addEventListener('click', () => {
+  on(el.btnDeleteExpense, 'click', () => {
     const id = el.expenseId.value;
     if (!id) return;
     commitTrip((t) => { t.expenses = (t.expenses || []).filter((x) => x.id !== id); });
@@ -2099,14 +2193,14 @@ function wireEvents() {
   });
 
   // Firebase Connect / Share / Disconnect / Clear
-  el.btnRandomTripId.addEventListener('click', () => {
+  on(el.btnRandomTripId, 'click', () => {
     const base = normalizeTripId(el.fbTripId.value).replace(/-[a-z0-9]{8}$/, '') || 'trip';
     el.fbTripId.value = `${base}-${randomToken(8)}`;
   });
 
-  el.firebaseForm.addEventListener('submit', async (e) => {
+  on(el.firebaseForm, 'submit', async (e) => {
     e.preventDefault();
-    el.fbError.classList.add('hidden');
+    setErr(el.fbError);
     el.btnFbConnect.disabled = true;
     el.btnFbConnect.textContent = 'Connecting…';
     try {
@@ -2115,8 +2209,7 @@ function wireEvents() {
       closeModal(el.dbModal);
       showToast(`Connected to ${tripId}`);
     } catch (err) {
-      el.fbError.textContent = err?.message || 'Failed to connect to Firebase.';
-      el.fbError.classList.remove('hidden');
+      setErr(el.fbError, err?.message || 'Failed to connect to Firebase.');
     } finally {
       el.btnFbConnect.disabled = false;
       el.btnFbConnect.textContent = 'Connect';
@@ -2125,13 +2218,10 @@ function wireEvents() {
 
   const copyText = async (text, inputEl) => {
     try { await navigator.clipboard.writeText(text); return true; }
-    catch {
-      inputEl?.select();
-      try { return document.execCommand('copy'); } catch { return false; }
-    }
+    catch { inputEl?.select(); try { return document.execCommand('copy'); } catch { return false; } }
   };
 
-  el.btnGenerateShare.addEventListener('click', async () => {
+  on(el.btnGenerateShare, 'click', async () => {
     if (!state.connection) return;
     const link = buildInviteUrl(state.connection);
     el.inviteLinkInput.value = link;
@@ -2139,32 +2229,27 @@ function wireEvents() {
     el.shareLinkBox.classList.remove('hidden');
     showToast((await copyText(link, el.inviteLinkInput)) ? 'Share link copied!' : 'Share link ready');
   });
+  on(el.btnCopyInvite, 'click', async () => { showToast((await copyText(el.inviteLinkInput.value, el.inviteLinkInput)) ? 'Invite link copied!' : 'Select and copy the link'); });
 
-  el.btnCopyInvite.addEventListener('click', async () => {
-    showToast((await copyText(el.inviteLinkInput.value, el.inviteLinkInput)) ? 'Invite link copied!' : 'Select and copy the link');
-  });
-
-  el.btnDisconnectDb.addEventListener('click', async () => {
+  on(el.btnDisconnectDb, 'click', async () => {
     el.btnDisconnectDb.disabled = true;
     try {
       if (window.location.hash.startsWith('#connect=')) history.replaceState(null, '', window.location.pathname + window.location.search);
       await connectLocal();
       closeModal(el.dbModal);
       showToast('Switched back to Local Mode');
-    } finally {
-      el.btnDisconnectDb.disabled = false;
-    }
+    } finally { el.btnDisconnectDb.disabled = false; }
   });
 
-  el.btnClearDb.addEventListener('click', () => {
+  on(el.btnClearDb, 'click', () => {
     const open = el.clearDbForm.classList.contains('hidden');
     el.shareLinkBox.classList.add('hidden');
     el.clearDbForm.classList.toggle('hidden', !open);
     if (open) { el.clearDbInput.value = ''; el.btnConfirmClearDb.disabled = true; el.clearDbInput.focus(); }
   });
-  el.clearDbInput.addEventListener('input', () => { el.btnConfirmClearDb.disabled = el.clearDbInput.value.trim() !== el.clearDbTarget.textContent.trim(); });
-  el.btnCancelClearDb.addEventListener('click', () => { el.clearDbForm.classList.add('hidden'); el.clearDbInput.value = ''; el.btnConfirmClearDb.disabled = true; });
-  el.clearDbForm.addEventListener('submit', async (e) => {
+  on(el.clearDbInput, 'input', () => { el.btnConfirmClearDb.disabled = el.clearDbInput.value.trim() !== el.clearDbTarget.textContent.trim(); });
+  on(el.btnCancelClearDb, 'click', () => { el.clearDbForm.classList.add('hidden'); el.clearDbInput.value = ''; el.btnConfirmClearDb.disabled = true; });
+  on(el.clearDbForm, 'submit', async (e) => {
     e.preventDefault();
     const expected = el.clearDbTarget.textContent.trim();
     if (!state.connection || el.clearDbInput.value.trim() !== expected) return;
@@ -2175,24 +2260,19 @@ function wireEvents() {
       fitMapToVisible();
       closeModal(el.dbModal);
       if (saved) showToast(`Cleared "${expected}"`);
-    } finally {
-      el.btnConfirmClearDb.disabled = el.clearDbInput.value.trim() !== expected;
-    }
+    } finally { el.btnConfirmClearDb.disabled = el.clearDbInput.value.trim() !== expected; }
   });
 
   // Backup modal (Export / Import / Clear local)
-  el.btnExportJson.addEventListener('click', () => {
-    downloadFile(`${normalizeTripId(state.connection?.tripId || 'trip')}.json`, JSON.stringify(state.trip, null, 2));
+  const exportTrip = (ext, payload, mime, label) => {
+    downloadFile(`${normalizeTripId(state.connection?.tripId || 'trip')}.${ext}`, JSON.stringify(payload, null, 2), mime);
     closeModal(el.backupModal);
-    showToast('Exported trip JSON');
-  });
-  el.btnExportGeojson.addEventListener('click', () => {
-    downloadFile(`${normalizeTripId(state.connection?.tripId || 'trip')}.geojson`, JSON.stringify(tripToGeoJson(state.trip), null, 2), 'application/geo+json');
-    closeModal(el.backupModal);
-    showToast('Exported GeoJSON');
-  });
+    showToast(label);
+  };
+  on(el.btnExportJson, 'click', () => exportTrip('json', state.trip, 'application/json', 'Exported trip JSON'));
+  on(el.btnExportGeojson, 'click', () => exportTrip('geojson', tripToGeoJson(state.trip), 'application/geo+json', 'Exported GeoJSON'));
 
-  el.inputImportFile.addEventListener('change', async (e) => {
+  on(el.inputImportFile, 'change', async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
@@ -2222,12 +2302,10 @@ function wireEvents() {
       }
     } catch (err) {
       showToast(err?.message || 'Could not import file');
-    } finally {
-      el.inputImportFile.value = '';
-    }
+    } finally { el.inputImportFile.value = ''; }
   });
 
-  el.btnClearTrip.addEventListener('click', () => {
+  on(el.btnClearTrip, 'click', () => {
     if (state.connection || !window.confirm('Clear local storage? This removes your locally saved trip in this browser.')) return;
     clearLocalTrip();
     resetTripViewState();

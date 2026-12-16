@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=24" />
+    <link rel="stylesheet" href="./styles.css?v=33" />
   </head>
   <body>
     <div id="app" class="app-shell">
@@ -332,7 +332,11 @@ service cloud.firestore {
             <div class="firebase-form">
               <div class="field">
                 <label for="ai-model-select">Model</label>
-                <select id="ai-model-select" class="text-input mono"></select>
+                <div class="copy-row">
+                  <select id="ai-model-select" class="text-input mono"></select>
+                  <button id="btn-test-ai-models" class="ghost-btn" type="button">Test</button>
+                  <button id="ai-test-tip" type="button" class="info-tip" aria-label="About Test models">ⓘ</button>
+                </div>
               </div>
               <div id="ai-model-error" class="form-error hidden"></div>
               <div id="ai-connected-grounding-wrap" class="check-group hidden">
@@ -417,15 +421,80 @@ service cloud.firestore {
     </div>
 
     <div id="ai-prompt-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ai-prompt-title">
-      <div class="modal-card modal-sm">
+      <div class="modal-card modal-md">
         <div class="modal-header">
           <h2 id="ai-prompt-title">Suggest</h2>
           <button class="icon-btn" type="button" data-close="ai-prompt-modal" aria-label="Close">✕</button>
         </div>
         <form id="ai-prompt-form" class="modal-body">
           <p id="ai-prompt-desc" class="section-desc" style="margin:0"></p>
+
+          <div id="ai-opt-nearby" class="ai-opt-section hidden">
+            <div class="field-row">
+              <div class="field field-sm">
+                <label for="ai-prompt-radius">Radius (km)</label>
+                <input id="ai-prompt-radius" class="text-input" type="number" min="0.2" max="50" step="any" value="2" placeholder="2" />
+              </div>
+              <div id="ai-nearby-sites-field" class="field hidden">
+                <label for="ai-nearby-sites">Sites to scout</label>
+                <input id="ai-nearby-sites" class="text-input" type="text" autocomplete="off" />
+              </div>
+            </div>
+            <div class="field">
+              <label>Activities (optional)</label>
+              <div id="ai-nearby-cats" class="ai-opt-chips"></div>
+            </div>
+          </div>
+
+          <div id="ai-opt-cluster" class="ai-opt-section hidden">
+            <div class="field-row ai-opt-row-center">
+              <div class="field field-sm">
+                <label for="ai-cluster-count">Groups</label>
+                <input id="ai-cluster-count" class="text-input" type="number" min="1" max="14" step="1" placeholder="Auto" />
+              </div>
+              <label id="ai-cluster-reuse-row" class="check-row ai-opt-check-pad">
+                <input id="ai-cluster-reuse" type="checkbox" checked />
+                <span>Reuse existing groups</span>
+              </label>
+            </div>
+            <div class="field">
+              <label>Style (optional)</label>
+              <div id="ai-cluster-styles" class="ai-opt-chips">
+                <button type="button" class="opt-chip" data-opt="By area">By area</button>
+                <button type="button" class="opt-chip" data-opt="Relaxed">Relaxed</button>
+                <button type="button" class="opt-chip" data-opt="Packed">Packed</button>
+                <button type="button" class="opt-chip" data-opt="By theme">By theme</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="ai-opt-order" class="ai-opt-section hidden">
+            <div class="field-row">
+              <div class="field">
+                <label for="ai-order-start">Start time</label>
+                <input id="ai-order-start" class="text-input" type="text" placeholder="09:00" autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="ai-order-end">End time</label>
+                <input id="ai-order-end" class="text-input" type="text" placeholder="21:00" autocomplete="off" />
+              </div>
+            </div>
+            <label class="check-row">
+              <input id="ai-order-keep-times" type="checkbox" checked />
+              <span>Keep existing stop times</span>
+            </label>
+            <div class="field">
+              <label>Priority (optional)</label>
+              <div id="ai-order-priorities" class="ai-opt-chips">
+                <button type="button" class="opt-chip" data-opt="Shortest route">Shortest route</button>
+                <button type="button" class="opt-chip" data-opt="Best time of day">Best time of day</button>
+                <button type="button" class="opt-chip" data-opt="Relaxed pace">Relaxed pace</button>
+              </div>
+            </div>
+          </div>
+
           <div class="field">
-            <label for="ai-prompt-input" id="ai-prompt-label">Preferences</label>
+            <label for="ai-prompt-input" id="ai-prompt-label">Custom prompt (optional)</label>
             <input id="ai-prompt-input" class="text-input" type="text" autocomplete="off" />
           </div>
           <div id="ai-prompt-error" class="form-error hidden"></div>
@@ -441,6 +510,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=24"></script>
+    <script type="module" src="./src/app.js?v=33"></script>
   </body>
 </html>

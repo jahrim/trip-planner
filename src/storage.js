@@ -1,5 +1,6 @@
-import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=24';
-import { normalizeCurrency } from './expenses.js?v=24';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=33';
+import { normalizeCurrency } from './expenses.js?v=33';
+import { validCoords } from './gmaps.js?v=33';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
@@ -65,7 +66,7 @@ function normalizeTripData(data) {
 
   const places = Array.isArray(data.places)
     ? data.places
-        .filter((p) => p && Number.isFinite(+p.lat) && Number.isFinite(+p.lng) && Math.abs(+p.lat) <= 90 && Math.abs(+p.lng) <= 180)
+        .filter((p) => p && validCoords(+p.lat, +p.lng))
         .map((p, i) => {
           const gid = p.groupId !== undefined ? p.groupId : p.dayId;
           const cleanGid = gid ? String(gid) : null;
@@ -119,14 +120,10 @@ function normalizeTripData(data) {
     : [];
 
   const cLat = +data.center?.lat, cLng = +data.center?.lng;
-  const centerOk = Number.isFinite(cLat) && Number.isFinite(cLng) && Math.abs(cLat) <= 90 && Math.abs(cLng) <= 180;
   return {
     title: String(data.title || 'Trip'),
-    center: centerOk ? { lat: cLat, lng: cLng, zoom: Number.isFinite(+data.center.zoom) ? +data.center.zoom : 12 } : base.center,
-    groups,
-    places,
-    expenses,
-    updatedAt: Number(data.updatedAt || Date.now()),
+    center: validCoords(cLat, cLng) ? { lat: cLat, lng: cLng, zoom: Number.isFinite(+data.center.zoom) ? +data.center.zoom : 12 } : base.center,
+    groups, places, expenses, updatedAt: Number(data.updatedAt || Date.now()),
   };
 }
 
@@ -326,11 +323,7 @@ export function parseImportedFile(rawText, addedBy = 'User') {
   const parsed = JSON.parse(rawText);
   if (parsed?.type === 'FeatureCollection' && Array.isArray(parsed.features)) {
     const places = parsed.features
-      .filter((f) => {
-        if (f?.geometry?.type !== 'Point' || !Array.isArray(f.geometry.coordinates)) return false;
-        const [lng, lat] = f.geometry.coordinates.map(Number);
-        return Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
-      })
+      .filter((f) => f?.geometry?.type === 'Point' && Array.isArray(f.geometry.coordinates) && validCoords(+f.geometry.coordinates[1], +f.geometry.coordinates[0]))
       .map((f, i) => {
         const [lng, lat] = f.geometry.coordinates.map(Number);
         const props = f.properties || {};

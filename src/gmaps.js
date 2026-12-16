@@ -1,7 +1,8 @@
+export const GMAPS_URL_RE = /^https?:\/\/(www\.)?(google\.[^/]+\/maps|maps\.google\.[^/]+|maps\.app\.goo\.gl|goo\.gl\/maps)/i;
 const SHORT_LINK_RE = /^https?:\/\/(maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs)\//i;
 const RAW_COORDS_RE = /^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
 
-const validCoords = (lat, lng) =>
+export const validCoords = (lat, lng) =>
   Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
 
 function decodeSegment(raw) {
@@ -75,9 +76,8 @@ export function parseGoogleMapsInput(input) {
 
 export function buildGoogleMapsLink(place) {
   const url = (place.sourceUrl || '').trim();
-  const isGmaps = /^https?:\/\/(www\.)?(google\.[^/]+\/maps|maps\.google\.[^/]+|maps\.app\.goo\.gl|goo\.gl\/maps)/i.test(url);
   const isTruncated = /\/maps\/place\//i.test(url) && !/\/data=!/i.test(url);
-  if (isGmaps && !isTruncated) return url;
+  if (GMAPS_URL_RE.test(url) && !isTruncated) return url;
   return `https://www.google.com/maps/search/?api=1&query=${Number(place.lat).toFixed(6)},${Number(place.lng).toFixed(6)}`;
 }
 
@@ -90,18 +90,28 @@ export function buildGoogleMapsRouteLink(places, travelmode = 'walking') {
   return `https://www.google.com/maps/dir/?${params}`;
 }
 
-function fetchWithTimeout(url, { timeoutMs = 4500, signal } = {}) {
+export async function fetchWithTimeout(url, { timeoutMs = 4500, signal, ...rest } = {}) {
   const ctrl = new AbortController();
+  let timedOut = false;
   const onAbort = () => ctrl.abort(signal.reason);
   if (signal) {
-    if (signal.aborted) { ctrl.abort(signal.reason); return fetch(url, { signal: ctrl.signal }); }
+    if (signal.aborted) {
+      const err = new Error('Request cancelled.');
+      err.name = 'AbortError';
+      throw err;
+    }
     signal.addEventListener('abort', onAbort, { once: true });
   }
-  const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), timeoutMs);
-  return fetch(url, { signal: ctrl.signal }).finally(() => {
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
+  try {
+    return await fetch(url, { ...rest, signal: ctrl.signal });
+  } catch (err) {
+    if (timedOut) { const t = new Error('Request timed out.'); t.isTimeout = true; throw t; }
+    throw err;
+  } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
-  });
+  }
 }
 
 export async function searchOsmPlaces(query, biasCenter = null, { signal } = {}) {
