@@ -1,11 +1,13 @@
-import { createEmptyTrip, GROUP_COLORS } from './sampleData.js';
-import { normalizeCurrency } from './expenses.js';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=24';
+import { normalizeCurrency } from './expenses.js?v=24';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
 const USER_NAMES_KEY = 'trip_planner_users_v1';
 const FIREBASE_CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
 const CONFIG_KEYS = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId', 'databaseURL'];
+const VALID_CATEGORIES = new Set(CATEGORIES.map((c) => c.id));
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const readStore = (key, fallback = null) => {
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback; }
@@ -48,36 +50,43 @@ function normalizeTripData(data) {
   const base = createEmptyTrip();
   if (!data || typeof data !== 'object') return base;
   const rawGroups = Array.isArray(data.groups) ? data.groups : Array.isArray(data.days) ? data.days : null;
+  const seenGroups = new Set();
   const groups = Array.isArray(rawGroups)
-    ? rawGroups.map((g, i) => ({
-        id: String(g.id || `group-${i + 1}`),
-        name: String(g.name || `Group ${i + 1}`),
-        color: /^#[0-9a-fA-F]{6}$/.test(g.color) ? g.color : GROUP_COLORS[i % GROUP_COLORS.length],
-      }))
+    ? rawGroups
+        .filter((g) => g && typeof g === 'object')
+        .map((g, i) => ({
+          id: String(g.id || `group-${i + 1}`),
+          name: String(g.name || `Group ${i + 1}`),
+          color: /^#[0-9a-fA-F]{6}$/.test(g.color) ? g.color : GROUP_COLORS[i % GROUP_COLORS.length],
+        }))
+        .filter((g) => !seenGroups.has(g.id) && seenGroups.add(g.id))
     : base.groups;
+  const groupIds = new Set(groups.map((g) => g.id));
 
   const places = Array.isArray(data.places)
     ? data.places
         .filter((p) => p && Number.isFinite(+p.lat) && Number.isFinite(+p.lng) && Math.abs(+p.lat) <= 90 && Math.abs(+p.lng) <= 180)
         .map((p, i) => {
           const gid = p.groupId !== undefined ? p.groupId : p.dayId;
+          const cleanGid = gid ? String(gid) : null;
           const ratings = {};
           if (p.ratings && typeof p.ratings === 'object' && !Array.isArray(p.ratings)) {
             for (const [u, s] of Object.entries(p.ratings)) {
               const n = Math.round(+s);
-              if (u && Number.isFinite(n) && n >= 0 && n <= 5) ratings[String(u)] = n;
+              if (u && !BAD_KEYS.has(u) && Number.isFinite(n) && n >= 0 && n <= 5) ratings[String(u)] = n;
             }
           } else if (Array.isArray(p.votes)) {
-            for (const u of p.votes) if (u) ratings[String(u)] = 5;
+            for (const u of p.votes) if (u && !BAD_KEYS.has(String(u))) ratings[String(u)] = 5;
           }
+          const cat = String(p.category || 'sight');
           return {
             id: String(p.id || `p-${Date.now()}-${i}`),
             name: String(p.name || 'Untitled place'),
             lat: +p.lat,
             lng: +p.lng,
-            groupId: gid ? String(gid) : null,
+            groupId: cleanGid && groupIds.has(cleanGid) ? cleanGid : null,
             order: Number.isFinite(+p.order) ? +p.order : i,
-            category: String(p.category || 'sight'),
+            category: VALID_CATEGORIES.has(cat) ? cat : 'sight',
             notes: String(p.notes || ''),
             time: String(p.time || ''),
             sourceUrl: String(p.sourceUrl || ''),
@@ -89,25 +98,31 @@ function normalizeTripData(data) {
 
   const expenses = Array.isArray(data.expenses)
     ? data.expenses
-        .filter((e) => e && +e.amount > 0 && e.from && e.to)
-        .map((e, i) => ({
-          id: String(e.id || `e-${Date.now()}-${i}`),
-          from: String(e.from).trim().slice(0, 30),
-          to: String(e.to).trim().slice(0, 30),
-          amount: +e.amount,
-          currency: normalizeCurrency(e.currency),
-          note: String(e.note || ''),
-          placeId: e.placeId ? String(e.placeId) : null,
-          settled: Boolean(e.settled),
-          createdAt: Number(e.createdAt || Date.now()),
-        }))
+        .map((e, i) => {
+          if (!e || typeof e !== 'object') return null;
+          const from = String(e.from || '').trim().slice(0, 30);
+          const to = String(e.to || '').trim().slice(0, 30);
+          if (!from || !to || from.toLowerCase() === to.toLowerCase() || !(+e.amount > 0)) return null;
+          return {
+            id: String(e.id || `e-${Date.now()}-${i}`),
+            from,
+            to,
+            amount: +e.amount,
+            currency: normalizeCurrency(e.currency),
+            note: String(e.note || ''),
+            placeId: e.placeId ? String(e.placeId) : null,
+            settled: Boolean(e.settled),
+            createdAt: Number(e.createdAt || Date.now()),
+          };
+        })
+        .filter(Boolean)
     : [];
 
+  const cLat = +data.center?.lat, cLng = +data.center?.lng;
+  const centerOk = Number.isFinite(cLat) && Number.isFinite(cLng) && Math.abs(cLat) <= 90 && Math.abs(cLng) <= 180;
   return {
     title: String(data.title || 'Trip'),
-    center: Number.isFinite(+data.center?.lat)
-      ? { lat: +data.center.lat, lng: +data.center.lng, zoom: Number(data.center.zoom || 12) }
-      : base.center,
+    center: centerOk ? { lat: cLat, lng: cLng, zoom: Number.isFinite(+data.center.zoom) ? +data.center.zoom : 12 } : base.center,
     groups,
     places,
     expenses,
@@ -197,8 +212,11 @@ export class LocalStorageAdapter {
     return trip;
   }
 
-  async save(trip) {
-    const next = { ...trip, updatedAt: Date.now() };
+  async commit(mutator) {
+    const saved = readStore(LOCAL_TRIP_KEY);
+    const draft = saved ? normalizeTripData(saved) : createEmptyTrip();
+    mutator(draft);
+    const next = { ...draft, updatedAt: Date.now() };
     writeStore(LOCAL_TRIP_KEY, next);
     return next;
   }
@@ -213,10 +231,12 @@ export class FirebaseAdapter {
   constructor(config, tripId) {
     this.config = config;
     this.tripId = normalizeTripId(tripId);
-    this._unsub = this._app = this._docRef = this._setDoc = this._deleteApp = null;
+    this._unsub = this._app = this._db = this._docRef = this._runTransaction = this._deleteApp = null;
+    this._closed = false;
+    this._writeQueue = Promise.resolve();
   }
 
-  async connect(onUpdate) {
+  async connect(onUpdate, onError) {
     let appMod, fsMod;
     try {
       [appMod, fsMod] = await Promise.all([
@@ -226,22 +246,26 @@ export class FirebaseAdapter {
     } catch {
       throw new Error('Could not load the Firebase SDK. Check your internet connection.');
     }
+    if (this._closed) return null;
 
     this._app = appMod.initializeApp(this.config, `trip-planner-${Date.now()}`);
     this._deleteApp = appMod.deleteApp;
-    this._docRef = fsMod.doc(fsMod.getFirestore(this._app), 'trips', this.tripId);
-    this._setDoc = fsMod.setDoc;
+    this._db = fsMod.getFirestore(this._app);
+    this._docRef = fsMod.doc(this._db, 'trips', this.tripId);
+    this._runTransaction = fsMod.runTransaction;
 
     try {
       const snap = await fsMod.getDoc(this._docRef);
+      if (this._closed) return null;
       const trip = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
       if (!snap.exists()) await fsMod.setDoc(this._docRef, trip);
+      if (this._closed) return null;
       onUpdate(trip);
 
       this._unsub = fsMod.onSnapshot(
         this._docRef,
-        (docSnap) => { if (docSnap.exists()) onUpdate(normalizeTripData(docSnap.data())); },
-        (err) => console.error('Firestore live sync error:', err)
+        (docSnap) => { if (!this._closed && docSnap.exists()) onUpdate(normalizeTripData(docSnap.data())); },
+        (err) => { console.error('Firestore live sync error:', err); onError?.(err); }
       );
       return trip;
     } catch (err) {
@@ -250,13 +274,26 @@ export class FirebaseAdapter {
     }
   }
 
-  async save(trip) {
-    const next = { ...trip, updatedAt: Date.now() };
-    await this._setDoc(this._docRef, next);
-    return next;
+  commit(mutator) {
+    const run = async () => {
+      if (this._closed) throw new Error('Disconnected from Firebase.');
+      let saved;
+      await this._runTransaction(this._db, async (tx) => {
+        const snap = await tx.get(this._docRef);
+        const draft = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
+        mutator(draft);
+        saved = { ...draft, updatedAt: Date.now() };
+        tx.set(this._docRef, saved);
+      });
+      return saved;
+    };
+    const p = this._writeQueue.then(run, run);
+    this._writeQueue = p.catch(() => {});
+    return p;
   }
 
   async disconnect() {
+    this._closed = true;
     this._unsub?.();
     this._unsub = null;
     if (this._app && this._deleteApp) {
@@ -304,7 +341,7 @@ export function parseImportedFile(rawText, addedBy = 'User') {
           lng,
           groupId: null,
           order: i,
-          category: String(props.category || 'sight'),
+          category: VALID_CATEGORIES.has(String(props.category || '')) ? String(props.category) : 'sight',
           notes: String(props.notes || props.description || props.Description || ''),
           time: String(props.time || ''),
           sourceUrl: String(props.sourceUrl || ''),

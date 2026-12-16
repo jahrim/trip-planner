@@ -45,13 +45,24 @@ export function formatMoney(amount, currency) {
   return meta ? `${meta.symbol}${formatted}` : `${code} ${formatted}`;
 }
 
+export const normPerson = (s) => String(s || '').trim().toLowerCase();
+
 export function summarizeExpenses(expenses) {
   const pairMap = new Map();
+  const display = new Map();
+  const remember = (k, raw) => {
+    const prev = display.get(k);
+    if (!prev || (prev === k && raw !== k)) display.set(k, raw);
+  };
   for (const e of expenses || []) {
-    if (!e || e.settled || !e.from || !e.to || e.from === e.to || !(Number(e.amount) > 0)) continue;
+    if (!e || e.settled || !(Number(e.amount) > 0)) continue;
+    const from = String(e.from || '').trim(), to = String(e.to || '').trim();
+    const fk = from.toLowerCase(), tk = to.toLowerCase();
+    if (!fk || !tk || fk === tk) continue;
+    remember(fk, from);
+    remember(tk, to);
     const cur = normalizeCurrency(e.currency);
-    const from = e.from.trim(), to = e.to.trim();
-    const [a, b, sign] = from < to ? [from, to, 1] : [to, from, -1];
+    const [a, b, sign] = fk < tk ? [fk, tk, 1] : [tk, fk, -1];
     const key = `${a}\0${b}\0${cur}`;
     pairMap.set(key, (pairMap.get(key) || 0) + sign * Number(e.amount));
   }
@@ -60,9 +71,9 @@ export function summarizeExpenses(expenses) {
   for (const [key, net] of pairMap) {
     if (Math.abs(net) < 1e-6) continue;
     const [a, b, currency] = key.split('\0');
-    const [from, to] = net > 0 ? [a, b] : [b, a];
-    const dirKey = `${from}\0${to}`;
-    if (!dirMap.has(dirKey)) dirMap.set(dirKey, { from, to, amounts: [] });
+    const [fk, tk] = net > 0 ? [a, b] : [b, a];
+    const dirKey = `${fk}\0${tk}`;
+    if (!dirMap.has(dirKey)) dirMap.set(dirKey, { from: display.get(fk) || fk, to: display.get(tk) || tk, amounts: [] });
     dirMap.get(dirKey).amounts.push({ currency, amount: Math.abs(net) });
   }
 

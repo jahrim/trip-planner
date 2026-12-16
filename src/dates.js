@@ -7,8 +7,9 @@ const MONTH_RE = Object.keys(MONTH_MAP).sort((a, b) => b.length - a.length).join
 const ISO_RE = /(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/g;
 const MDY_RE = new RegExp(`\\b(${MONTH_RE})\\.?[\\s-]+(\\d{1,2})(?:st|nd|rd|th)?(?:(?:,\\s*|\\s+)(\\d{4}))?\\b`, 'gi');
 const DMY_RE = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?[\\s-]+(${MONTH_RE})\\.?(?:(?:,\\s*|[\\s-]+)(\\d{4}))?\\b`, 'gi');
-const DOT_RE = /(?<![\d:])(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?(?![\d:])/g;
+const DOT_RE = /(?<![\d:$€£¥a-zA-Z])(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?(?![\d:a-zA-Z])/g;
 const SEP_RE = /(?<![\d:/-])(\d{1,2})([/-])(\d{1,2})(?:\2(\d{2}|\d{4}))?(?![\d:/-])/g;
+const DOT_SKIP_PREFIX_RE = /(?:\b(?:day|days|part|stop|step|v|ver)\s+|[$€£¥])$/i;
 
 function localePrefersDayFirst() {
   try {
@@ -37,14 +38,18 @@ function extractDates(name, dayFirst = localePrefersDayFirst()) {
   for (const m of text.matchAll(ISO_RE)) add(+m[1], +m[2], +m[3]);
   for (const m of text.matchAll(MDY_RE)) add(normYear(m[3]), MONTH_MAP[m[1].toLowerCase()], +m[2]);
   for (const m of text.matchAll(DMY_RE)) add(normYear(m[3]), MONTH_MAP[m[2].toLowerCase()], +m[1]);
-  for (const m of text.matchAll(DOT_RE)) {
-    const [a, b] = [+m[1], +m[2]];
-    add(normYear(m[3]), a <= 12 && b > 12 ? a : b, a <= 12 && b > 12 ? b : a);
-  }
-  for (const m of text.matchAll(SEP_RE)) {
-    const [a, b] = [+m[1], +m[3]];
-    const useDmy = a > 12 && b <= 12 ? true : b > 12 && a <= 12 ? false : dayFirst;
-    add(normYear(m[4]), useDmy ? b : a, useDmy ? a : b);
+  if (!found.length) {
+    for (const m of text.matchAll(DOT_RE)) {
+      if (!m[3] && DOT_SKIP_PREFIX_RE.test(text.slice(Math.max(0, m.index - 12), m.index))) continue;
+      const [a, b] = [+m[1], +m[2]];
+      add(normYear(m[3]), a <= 12 && b > 12 ? a : b, a <= 12 && b > 12 ? b : a);
+    }
+    for (const m of text.matchAll(SEP_RE)) {
+      if (m[2] === '-' && !m[4]) continue;
+      const [a, b] = [+m[1], +m[3]];
+      const useDmy = a > 12 && b <= 12 ? true : b > 12 && a <= 12 ? false : dayFirst;
+      add(normYear(m[4]), useDmy ? b : a, useDmy ? a : b);
+    }
   }
   return found;
 }

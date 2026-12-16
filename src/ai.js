@@ -1,5 +1,5 @@
-import { CATEGORIES } from './sampleData.js';
-import { searchOsmPlaces } from './gmaps.js';
+import { CATEGORIES } from './sampleData.js?v=24';
+import { searchOsmPlaces } from './gmaps.js?v=24';
 
 const AI_CONFIG_KEY = 'trip_planner_ai_v1';
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -51,16 +51,50 @@ const briefPlace = (p, withMeta = false) => ({
   ...(withMeta ? { time: p.time || '', notes: p.notes ? p.notes.slice(0, 100) : '' } : {}),
 });
 
+function scanBalancedJson(text, openCh, closeCh) {
+  let idx = text.indexOf(openCh);
+  while (idx >= 0) {
+    let depth = 0, inStr = false, esc = false;
+    for (let i = idx; i < text.length; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === openCh) depth++;
+      else if (ch === closeCh && --depth === 0) {
+        try {
+          const val = JSON.parse(text.slice(idx, i + 1));
+          if (val && typeof val === 'object') return val;
+        } catch {}
+        break;
+      }
+    }
+    idx = text.indexOf(openCh, idx + 1);
+  }
+  return null;
+}
+
 function extractJson(raw) {
   const text = String(raw || '').trim();
   if (!text) throw new Error('Empty response from model.');
-  try { return JSON.parse(text); } catch {}
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced?.[1]) { try { return JSON.parse(fenced[1].trim()); } catch {} }
-  const sObj = text.indexOf('{'), sArr = text.indexOf('[');
-  const start = sObj >= 0 && (sArr < 0 || sObj < sArr) ? sObj : sArr;
-  const end = start === sObj ? text.lastIndexOf('}') : text.lastIndexOf(']');
-  if (start >= 0 && end > start) { try { return JSON.parse(text.slice(start, end + 1)); } catch {} }
+  try {
+    const direct = JSON.parse(text);
+    if (direct && typeof direct === 'object') return direct;
+  } catch {}
+  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    try {
+      const val = JSON.parse(m[1].trim());
+      if (val && typeof val === 'object') return val;
+    } catch {}
+  }
+  const obj = scanBalancedJson(text, '{', '}');
+  if (obj) return obj;
+  const arr = scanBalancedJson(text, '[', ']');
+  if (Array.isArray(arr) && arr.some((x) => x && typeof x === 'object')) return arr;
   throw new Error('Could not parse structured JSON from model response.');
 }
 
@@ -77,8 +111,30 @@ function pickModel(models, patterns, exclude = null) {
   return models[0] || '';
 }
 
-async function fetchJson(url, opts, label) {
-  const res = await fetch(url, opts);
+async function fetchJson(url, opts, label, timeoutMs = 60000) {
+  const { signal, ...rest } = opts || {};
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ctrl.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) {
+      const err = new Error('Request cancelled.');
+      err.name = 'AbortError';
+      throw err;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, { ...rest, signal: ctrl.signal });
+  } catch (err) {
+    if (timedOut) throw new Error(`${label}: request timed out.`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const err = new Error(data?.error?.message || `${label} (${res.status})`);
@@ -100,12 +156,12 @@ async function withFallback(attempts, fn, statuses) {
   throw lastErr;
 }
 
-export async function fetchAvailableModels(cfg) {
+export async function fetchAvailableModels(cfg, { signal } = {}) {
   const apiKey = String(cfg?.apiKey || '').trim();
   if (!apiKey) throw new Error('Enter an API key.');
 
   if (cfg.provider === 'gemini') {
-    const data = await fetchJson(`${GEMINI_BASE}/models`, { headers: { 'x-goog-api-key': apiKey } }, 'Gemini API error');
+    const data = await fetchJson(`${GEMINI_BASE}/models`, { headers: { 'x-goog-api-key': apiKey }, signal }, 'Gemini API error', 15000);
     const models = (data.models || [])
       .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
       .map((m) => String(m.name || '').replace(/^models\//, ''))
@@ -118,14 +174,14 @@ export async function fetchAvailableModels(cfg) {
   }
 
   if (cfg.provider === 'claude') {
-    const data = await fetchJson(`${ANTHROPIC_BASE}/models`, { headers: ANTHROPIC_HEADERS(apiKey) }, 'Anthropic API error');
+    const data = await fetchJson(`${ANTHROPIC_BASE}/models`, { headers: ANTHROPIC_HEADERS(apiKey), signal }, 'Anthropic API error', 15000);
     const models = (data.data || []).map((m) => String(m?.id || '').trim()).filter(Boolean);
     return { models, recommended: pickModel(models, [/^claude-.*sonnet/i, /^claude-.*haiku/i]) };
   }
 
   const baseUrl = normalizeBaseUrl(cfg.baseUrl);
   try {
-    const data = await fetchJson(`${baseUrl}/models`, { headers: { Authorization: `Bearer ${apiKey}` } }, 'Endpoint error');
+    const data = await fetchJson(`${baseUrl}/models`, { headers: { Authorization: `Bearer ${apiKey}` }, signal }, 'Endpoint error', 15000);
     const models = (data.data || data.models || [])
       .map((m) => (typeof m === 'string' ? m : m?.id || m?.name || ''))
       .filter((m) => m && !/embedding|whisper|tts|dall-e|imagen|moderation|audio/i.test(m))
@@ -144,7 +200,7 @@ export async function fetchAvailableModels(cfg) {
   }
 }
 
-async function callGemini(cfg, { system, prompt, jsonMode = true, mapsAnchor = null, useSearch = false }) {
+async function callGemini(cfg, { system, prompt, jsonMode = true, mapsAnchor = null, useSearch = false, signal }) {
   const url = `${GEMINI_BASE}/models/${encodeURIComponent(cfg.model || 'gemini-2.5-flash')}:generateContent`;
   const wantMaps = Boolean(mapsAnchor && cfg.mapsGrounding !== false);
   const wantSearch = Boolean(useSearch && cfg.searchGrounding);
@@ -172,6 +228,7 @@ async function callGemini(cfg, { system, prompt, jsonMode = true, mapsAnchor = n
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
       body: JSON.stringify(body),
+      signal,
     }, 'Gemini API error');
 
     const cand = data?.candidates?.[0];
@@ -185,15 +242,16 @@ async function callGemini(cfg, { system, prompt, jsonMode = true, mapsAnchor = n
   }, [400, 403, 404]);
 }
 
-async function callAnthropic(cfg, { system, prompt, useSearch = false }) {
+async function callAnthropic(cfg, { system, prompt, useSearch = false, signal }) {
   const attempts = useSearch && cfg.searchGrounding ? [true, false] : [false];
   return withFallback(attempts, async (withSearch) => {
-    const body = { model: cfg.model, max_tokens: 2048, temperature: 0.3, system, messages: [{ role: 'user', content: prompt }] };
+    const body = { model: cfg.model, max_tokens: 4096, temperature: 0.3, system, messages: [{ role: 'user', content: prompt }] };
     if (withSearch) body.tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }];
     const data = await fetchJson(`${ANTHROPIC_BASE}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...ANTHROPIC_HEADERS(cfg.apiKey) },
       body: JSON.stringify(body),
+      signal,
     }, 'Anthropic API error');
 
     const blocks = Array.isArray(data?.content) ? data.content : [];
@@ -215,14 +273,14 @@ async function callAnthropic(cfg, { system, prompt, useSearch = false }) {
   }, [400, 403]);
 }
 
-async function callOpenAiCompat(cfg, { system, prompt, jsonMode = true }) {
+async function callOpenAiCompat(cfg, { system, prompt, jsonMode = true, signal }) {
   const baseUrl = normalizeBaseUrl(cfg.baseUrl);
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` };
   if (/openrouter\.ai/i.test(baseUrl)) headers['X-Title'] = 'Trip Planner';
   return withFallback(jsonMode ? [true, false] : [false], async (useJson) => {
     const body = { model: cfg.model, temperature: 0.3, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] };
     if (useJson) body.response_format = { type: 'json_object' };
-    const data = await fetchJson(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, 'AI endpoint error');
+    const data = await fetchJson(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal }, 'AI endpoint error');
     return { text: String(data?.choices?.[0]?.message?.content || '').trim(), mapChunks: [], webChunks: [], groundedMaps: false, groundedWeb: false };
   }, [400, 422]);
 }
@@ -234,7 +292,7 @@ function generateAi(cfg, opts) {
   return cfg.provider === 'claude' ? callAnthropic(cfg, opts) : callOpenAiCompat(cfg, opts);
 }
 
-export async function suggestInboxClusters(cfg, { inboxPlaces, existingGroups, allPlaces, userHint = '' }) {
+export async function suggestInboxClusters(cfg, { inboxPlaces, existingGroups, allPlaces, userHint = '', signal }) {
   if (!inboxPlaces.length) throw new Error('No places in Inbox to plan.');
   const existingSummary = existingGroups.map((g) => ({
     id: g.id,
@@ -256,6 +314,7 @@ Rules:
       inboxPlaces: inboxPlaces.map((p) => briefPlace(p, true)),
     }),
     jsonMode: true,
+    signal,
   });
 
   const parsed = extractJson(res.text);
@@ -278,7 +337,7 @@ Rules:
   return clusters;
 }
 
-export async function suggestGroupOrder(cfg, { group, groupPlaces, userHint = '' }) {
+export async function suggestGroupOrder(cfg, { group, groupPlaces, userHint = '', signal }) {
   if (groupPlaces.length < 2) throw new Error('Need at least 2 places in a group.');
   const system = `You are a travel itinerary planner. Order all stops in this group into the best visiting sequence and suggest realistic 24h visiting times (HH:MM).
 Return ONLY valid JSON: {"orderedIds":[string],"suggestedTimes":{"<stopId>":"HH:MM"},"reason":string}
@@ -295,6 +354,7 @@ Rules:
       stops: groupPlaces.map((p) => briefPlace(p, true)),
     }),
     jsonMode: true,
+    signal,
   });
 
   const parsed = extractJson(res.text);
@@ -347,7 +407,14 @@ function isDuplicatePlace(cand, existing) {
   return false;
 }
 
-export async function suggestNearbyPlaces(cfg, { lat, lng, areaLabel = '', anchorName = '', existingPlaces = [], interests = '' }) {
+function osmMatchesPlace(name, hit, areaLabel) {
+  const hn = normName(hit?.name), pn = normName(name), an = normName(areaLabel);
+  if (!hn || !pn) return false;
+  if (an && hn === an && pn !== an) return false;
+  return Boolean(matchChunk(name, [{ title: hit.name }]));
+}
+
+export async function suggestNearbyPlaces(cfg, { lat, lng, areaLabel = '', anchorName = '', existingPlaces = [], interests = '', signal }) {
   const useMaps = cfg.provider === 'gemini' && cfg.mapsGrounding !== false;
   const useSearch = (cfg.provider === 'gemini' || cfg.provider === 'claude') && Boolean(cfg.searchGrounding);
   const webHint = useSearch
@@ -372,6 +439,7 @@ Rules:
     jsonMode: !useMaps && !useSearch,
     mapsAnchor: useMaps ? { lat, lng } : null,
     useSearch,
+    signal,
   });
 
   let rawPlaces = [];
@@ -383,9 +451,11 @@ Rules:
     else throw err;
   }
 
-  const refined = await Promise.all(rawPlaces.slice(0, 6).map(async (item) => {
+  const refined = [];
+  for (const item of rawPlaces.slice(0, 6)) {
+    if (signal?.aborted) { const e = new Error('Request cancelled.'); e.name = 'AbortError'; throw e; }
     const name = String(item?.name || '').trim();
-    if (!name) return null;
+    if (!name) continue;
     const chunk = matchChunk(name, res.mapChunks);
     const webChunk = matchChunk(name, res.webChunks);
     const rawUrl = String(chunk?.uri || item?.mapsUrl || '').trim();
@@ -394,14 +464,19 @@ Rules:
 
     let pLat = Number(item?.lat), pLng = Number(item?.lng);
     const llmOk = Number.isFinite(pLat) && Number.isFinite(pLng) && Math.abs(pLat) <= 90 && Math.abs(pLng) <= 180 && haversineKm(lat, lng, pLat, pLng) <= 35;
+    const pickHit = (hits, maxAnchorKm) => hits.find((h) =>
+      osmMatchesPlace(name, h, areaLabel)
+      && haversineKm(lat, lng, h.lat, h.lng) <= maxAnchorKm
+      && (!llmOk || haversineKm(pLat, pLng, h.lat, h.lng) <= 2)
+    );
     try {
-      const hit = (await searchOsmPlaces(areaLabel ? `${name} ${areaLabel}` : name, { lat, lng })).find((h) => haversineKm(lat, lng, h.lat, h.lng) <= 15)
-        || (!llmOk && (await searchOsmPlaces(name, { lat, lng })).find((h) => haversineKm(lat, lng, h.lat, h.lng) <= 25));
+      const hit = pickHit(await searchOsmPlaces(areaLabel ? `${name} ${areaLabel}` : name, { lat, lng }, { signal }), 15)
+        || (!llmOk && pickHit(await searchOsmPlaces(name, { lat, lng }, { signal }), 25));
       if (hit) { pLat = hit.lat; pLng = hit.lng; }
     } catch {}
 
-    if (!Number.isFinite(pLat) || !Number.isFinite(pLng) || Math.abs(pLat) > 90 || Math.abs(pLng) > 180 || haversineKm(lat, lng, pLat, pLng) > 50) return null;
-    return {
+    if (!Number.isFinite(pLat) || !Number.isFinite(pLng) || Math.abs(pLat) > 90 || Math.abs(pLng) > 180 || haversineKm(lat, lng, pLat, pLng) > 50) continue;
+    refined.push({
       name,
       category: VALID_CATEGORIES.has(item?.category) ? item.category : 'sight',
       lat: +pLat.toFixed(6),
@@ -412,8 +487,8 @@ Rules:
       grounded: Boolean(chunk?.uri),
       groundedWeb: Boolean(webUrl),
       distanceKm: +haversineKm(lat, lng, pLat, pLng).toFixed(2),
-    };
-  }));
+    });
+  }
 
   const resolved = [], seen = [...existingPlaces];
   for (const item of refined) {

@@ -90,30 +90,47 @@ export function buildGoogleMapsRouteLink(places, travelmode = 'walking') {
   return `https://www.google.com/maps/dir/?${params}`;
 }
 
-export async function searchOsmPlaces(query, biasCenter = null) {
+function fetchWithTimeout(url, { timeoutMs = 4500, signal } = {}) {
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) { ctrl.abort(signal.reason); return fetch(url, { signal: ctrl.signal }); }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), timeoutMs);
+  return fetch(url, { signal: ctrl.signal }).finally(() => {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  });
+}
+
+export async function searchOsmPlaces(query, biasCenter = null, { signal } = {}) {
   const q = (query || '').trim();
-  if (q.length < 2) return [];
+  if (q.length < 2 || signal?.aborted) return [];
   try {
     const params = new URLSearchParams({ q, limit: '6', lang: 'en' });
     if (biasCenter && validCoords(biasCenter.lat, biasCenter.lng)) {
       params.set('lat', biasCenter.lat.toFixed(4));
       params.set('lon', biasCenter.lng.toFixed(4));
     }
-    const res = await fetch(`https://photon.komoot.io/api/?${params}`);
+    const res = await fetchWithTimeout(`https://photon.komoot.io/api/?${params}`, { timeoutMs: 4500, signal });
     if (res.ok) {
       const { features } = await res.json();
       if (features?.length) {
-        return features.map((f) => {
-          const p = f.properties || {}, [lng, lat] = f.geometry.coordinates;
-          const parts = [...new Set([p.district, p.city || p.county, p.state, p.country].filter(Boolean))];
-          return { name: p.name || parts[0] || q, subtitle: parts.join(', '), lat, lng };
-        });
+        return features
+          .filter((f) => Array.isArray(f?.geometry?.coordinates) && f.geometry.coordinates.length >= 2)
+          .map((f) => {
+            const p = f.properties || {}, [lng, lat] = f.geometry.coordinates;
+            const parts = [...new Set([p.district, p.city || p.county, p.state, p.country].filter(Boolean))];
+            return { name: p.name || parts[0] || q, subtitle: parts.join(', '), lat, lng };
+          });
       }
     }
   } catch {}
+  if (signal?.aborted) return [];
   try {
     const params = new URLSearchParams({ q, format: 'jsonv2', limit: '6', 'accept-language': 'en' });
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`);
+    const res = await fetchWithTimeout(`https://nominatim.openstreetmap.org/search?${params}`, { timeoutMs: 6000, signal });
     if (!res.ok) return [];
     return (await res.json()).map((item) => {
       const parts = (item.display_name || '').split(',').map((s) => s.trim());
@@ -122,9 +139,9 @@ export async function searchOsmPlaces(query, biasCenter = null) {
   } catch { return []; }
 }
 
-export async function reverseGeocode(lat, lng) {
+export async function reverseGeocode(lat, lng, { signal } = {}) {
   try {
-    const res = await fetch(`https://photon.komoot.io/reverse?lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}&lang=en`);
+    const res = await fetchWithTimeout(`https://photon.komoot.io/reverse?lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}&lang=en`, { timeoutMs: 4500, signal });
     if (!res.ok) return '';
     const p = (await res.json()).features?.[0]?.properties;
     return p ? p.name || [p.street, p.district || p.city].filter(Boolean).join(', ') : '';

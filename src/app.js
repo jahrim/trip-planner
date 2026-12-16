@@ -1,18 +1,18 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode,
-} from './gmaps.js';
-import { isGroupForToday, getGroupDayDelta } from './dates.js';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, summarizeExpenses } from './expenses.js';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js';
+} from './gmaps.js?v=24';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=24';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=24';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=24';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js';
+} from './storage.js?v=24';
 import {
   getSavedAiConfig, saveAiConfig, fetchAvailableModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js';
+} from './ai.js?v=24';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -69,8 +69,9 @@ const state = {
 };
 
 let map = null, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null;
-let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0;
+let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
+let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null;
 const markerById = new Map();
 const candidateMarkerById = new Map();
 
@@ -90,15 +91,34 @@ function showSmartFeedback(msg, isError = false) {
 }
 
 async function commitTrip(mutator) {
+  if (!state.adapter) {
+    showToast('Still connecting — try again in a moment');
+    return false;
+  }
+  const adapter = state.adapter;
+  const prev = state.trip;
   const draft = structuredClone(state.trip);
   mutator(draft);
   state.trip = draft;
   renderAll();
-  if (!state.adapter) return true;
+  pendingCommits++;
   try {
-    await state.adapter.save(draft);
+    const saved = await adapter.commit(mutator);
+    if (state.adapter !== adapter) return false;
+    pendingCommits = Math.max(0, pendingCommits - 1);
+    if (pendingCommits === 0 && saved) {
+      latestRemoteTrip = saved;
+      state.trip = saved;
+      renderAll();
+    }
     return true;
   } catch (err) {
+    if (state.adapter !== adapter) return false;
+    pendingCommits = Math.max(0, pendingCommits - 1);
+    if (pendingCommits === 0) {
+      state.trip = latestRemoteTrip || prev;
+      renderAll();
+    }
     console.error('Save failed:', err);
     showToast(`Save failed: ${err.message || err}`);
     return false;
@@ -111,6 +131,43 @@ function resetFilters() {
   state.searchFilter = '';
   el.smartInput.value = '';
   el.btnClearSearch.classList.add('hidden');
+}
+
+function resetTripViewState() {
+  clearTimeout(focusTimer);
+  resetFilters();
+  clearAiReview();
+  state.aiCandidates = [];
+  state.selectedPlaceId = null;
+  state.openPopupPlaceId = null;
+  setDropPinMode(false);
+  setAiExploreMode(false);
+  closeOtherPopups();
+}
+
+function ensurePlaceVisible(place) {
+  if (!place) return;
+  let changed = false;
+  if (state.searchFilter) {
+    const gName = state.trip.groups.find((g) => g.id === place.groupId)?.name || 'inbox';
+    const hay = normText([place.name, place.notes, getCategory(place.category).label, gName, place.addedBy].join(' '));
+    if (!hay.includes(normText(state.searchFilter))) {
+      state.searchFilter = '';
+      el.smartInput.value = '';
+      el.btnClearSearch.classList.add('hidden');
+      changed = true;
+    }
+  }
+  if (state.activeCategoryFilter !== 'all' && state.activeCategoryFilter !== place.category) {
+    state.activeCategoryFilter = 'all';
+    changed = true;
+  }
+  const gf = state.activeGroupFilter;
+  if ((gf === 'unassigned' && place.groupId) || (gf !== 'all' && gf !== 'unassigned' && gf !== place.groupId)) {
+    state.activeGroupFilter = place.groupId || 'unassigned';
+    changed = true;
+  }
+  if (changed) renderAll();
 }
 
 const getSortedGroups = () => [...state.trip.groups].sort((a, b) => cmpAlpha(a.name, b.name));
@@ -320,8 +377,11 @@ function closeOtherPopups(keepId = null) {
 function addMapPin(store, id, lngLat, { cls, color, icon, badge, zIndex, popupHtml, onClick }) {
   const pinEl = document.createElement('div');
   pinEl.className = cls;
-  pinEl.innerHTML = `<div class="custom-pin" style="background:${color}"><span class="custom-pin-inner">${esc(icon)}</span></div>${badge ? `<span class="custom-pin-num">${esc(badge)}</span>` : ''}`;
-  const popup = new maplibregl.Popup({ offset: [0, -34], maxWidth: '280px', focusAfterOpen: false }).setHTML(popupHtml);
+  pinEl.innerHTML = `<div class="custom-pin" style="background:${esc(color)}"><span class="custom-pin-inner">${esc(icon)}</span></div>${badge ? `<span class="custom-pin-num">${esc(badge)}</span>` : ''}`;
+  const popup = new maplibregl.Popup({
+    offset: { bottom: [0, -40], 'bottom-left': [0, -40], 'bottom-right': [0, -40], top: [0, 6], 'top-left': [0, 6], 'top-right': [0, 6], left: [20, -22], right: [-20, -22] },
+    maxWidth: '280px', focusAfterOpen: false,
+  }).setHTML(popupHtml);
   popup.on('open', () => { state.openPopupPlaceId = id; });
   popup.on('close', () => { if (state.openPopupPlaceId === id) state.openPopupPlaceId = null; });
   const marker = new maplibregl.Marker({ element: pinEl, anchor: 'bottom' }).setLngLat(lngLat).setPopup(popup).addTo(map);
@@ -456,14 +516,28 @@ function renderMap() {
   }
 }
 
-const getMapPadding = () => ({ top: 64, bottom: isMobile() && !state.sidebarCollapsed ? (el.sidebar?.offsetHeight || 0) + 40 : 52, left: 52, right: 52 });
+function getMapPadding() {
+  const h = el.mapStage?.clientHeight || window.innerHeight;
+  const w = el.mapStage?.clientWidth || window.innerWidth;
+  if (h < 140 || w < 140) return { top: 8, bottom: 8, left: 8, right: 8 };
+  const top = Math.min(64, Math.floor(h * 0.2));
+  const maxBottom = Math.max(40, h - top - 80);
+  const rawBottom = isMobile() && !state.sidebarCollapsed ? (el.sidebar?.offsetHeight || 0) + 40 : 52;
+  const horiz = Math.min(52, Math.floor(w * 0.15));
+  return { top, bottom: Math.min(rawBottom, maxBottom), left: horiz, right: horiz };
+}
 
 function fitMapToPoints(points) {
   if (!map || !points?.length) return;
-  if (points.length === 1) return map.flyTo({ center: [points[0].lng, points[0].lat], zoom: 15, duration: 550, padding: getMapPadding() });
+  const padding = getMapPadding();
+  if (points.length === 1) return map.flyTo({ center: [points[0].lng, points[0].lat], zoom: 15, duration: 550, padding });
   const bounds = new maplibregl.LngLatBounds();
   for (const p of points) bounds.extend([p.lng, p.lat]);
-  map.fitBounds(bounds, { padding: getMapPadding(), maxZoom: 15, duration: 500 });
+  try {
+    map.fitBounds(bounds, { padding, maxZoom: 15, duration: 500 });
+  } catch {
+    map.fitBounds(bounds, { padding: 16, maxZoom: 15, duration: 500 });
+  }
 }
 
 function fitMapToVisible() {
@@ -716,7 +790,15 @@ function renderAiReview() {
   if (state.aiOrderReview) {
     const g = state.trip.groups.find((x) => x.id === state.aiOrderReview.groupId);
     const valid = g ? getPlacesForGroup(g.id) : [];
-    if (!g || valid.length < 2) state.aiOrderReview = null;
+    if (!g || valid.length < 2) {
+      state.aiOrderReview = null;
+    } else {
+      const validIds = new Set(valid.map((p) => p.id));
+      const kept = state.aiOrderReview.orderedIds.filter((id) => validIds.has(id));
+      const seen = new Set(kept);
+      for (const p of valid) if (!seen.has(p.id)) kept.push(p.id);
+      state.aiOrderReview.orderedIds = kept;
+    }
   }
 
   const reviewing = Boolean(state.aiClusterReview?.length || state.aiOrderReview);
@@ -827,10 +909,13 @@ function reorderPlaceBefore(groupId, draggedId, targetId) {
 }
 
 function settlePairExpenses(a, b, currencies, summary = '') {
+  const ak = normPerson(a), bk = normPerson(b);
   const curSet = new Set(currencies.map(normalizeCurrency));
-  const matches = (state.trip.expenses || []).filter(
-    (e) => !e.settled && ((e.from === a && e.to === b) || (e.from === b && e.to === a)) && curSet.has(normalizeCurrency(e.currency))
-  );
+  const matches = (state.trip.expenses || []).filter((e) => {
+    if (e.settled) return false;
+    const fk = normPerson(e.from), tk = normPerson(e.to);
+    return ((fk === ak && tk === bk) || (fk === bk && tk === ak)) && curSet.has(normalizeCurrency(e.currency));
+  });
   if (!matches.length) return;
   const n = matches.length;
   if (!window.confirm(`Settle "${a} owes ${b}${summary ? ` (${summary})` : ''}"?\nThis will mark ${n} individual expense${n === 1 ? '' : 's'} as paid.`)) return;
@@ -840,15 +925,21 @@ function settlePairExpenses(a, b, currencies, summary = '') {
 }
 
 function getKnownPeople() {
-  const names = new Set();
-  const add = (n) => { if (n && n !== 'User') names.add(n); };
+  const byKey = new Map();
+  const add = (raw, allowUser = false) => {
+    const clean = String(raw || '').trim();
+    if (!clean || (!allowUser && clean === 'User')) return;
+    const k = clean.toLowerCase();
+    const prev = byKey.get(k);
+    if (!prev || (prev === k && clean !== k)) byKey.set(k, clean);
+  };
   add(state.userName);
   for (const p of state.trip.places || []) {
     add(p.addedBy);
     if (p.ratings) for (const u of Object.keys(p.ratings)) add(u);
   }
-  for (const e of state.trip.expenses || []) { if (e.from) names.add(e.from); if (e.to) names.add(e.to); }
-  return [...names].sort(cmpAlpha);
+  for (const e of state.trip.expenses || []) { add(e.from, true); add(e.to, true); }
+  return [...byKey.values()].sort(cmpAlpha);
 }
 
 function openExpenseModal(exp = {}) {
@@ -1027,24 +1118,46 @@ function openDbModal() {
 
 async function connectLocal() {
   if (state.adapter) { try { await state.adapter.disconnect(); } catch {} }
+  pendingCommits = 0;
+  latestRemoteTrip = null;
+  resetTripViewState();
   state.connection = null;
   state.userName = getSavedUserName('local');
   saveConnection(null);
-  state.adapter = new LocalStorageAdapter();
-  await state.adapter.connect((trip) => { state.trip = trip; renderAll(); });
+  const next = new LocalStorageAdapter();
+  state.adapter = next;
+  await next.connect((trip) => {
+    if (state.adapter !== next) return;
+    latestRemoteTrip = trip;
+    if (pendingCommits === 0) { state.trip = trip; renderAll(); }
+  });
   fitMapToVisible();
 }
 
 async function connectFirebase(config, tripId) {
   const cleanId = normalizeTripId(tripId);
   const next = new FirebaseAdapter(config, cleanId);
-  await next.connect((trip) => { state.trip = trip; renderAll(); });
+  let initialTrip = null;
+  await next.connect(
+    (trip) => {
+      if (state.adapter !== next) { initialTrip = trip; return; }
+      latestRemoteTrip = trip;
+      if (pendingCommits === 0) { state.trip = trip; renderAll(); }
+    },
+    (err) => {
+      if (state.adapter !== next) return;
+      showToast(`Live sync error: ${err?.message || 'connection lost'}`, 4500);
+    }
+  );
   if (state.adapter) { try { await state.adapter.disconnect(); } catch {} }
+  pendingCommits = 0;
+  resetTripViewState();
   state.adapter = next;
   state.connection = { provider: 'firebase', tripId: cleanId, config };
   const key = getTripUserKey(state.connection);
   state.userName = getSavedUserName(key);
   saveConnection(state.connection);
+  if (initialTrip) { latestRemoteTrip = initialTrip; state.trip = initialTrip; }
   renderAll();
   fitMapToVisible();
   if (!hasSavedUserName(key)) { closeModal(el.dbModal); openUserModal(true); }
@@ -1142,8 +1255,16 @@ function openAiModal() {
   el.aiModal.classList.remove('hidden');
 }
 
+function closeAiModal() {
+  aiConnectAbort?.abort();
+  aiConnectAbort = null;
+  closeModal(el.aiModal);
+}
+
 function closeAiPromptModal() {
   aiReqSeq++;
+  aiPromptAbort?.abort();
+  aiPromptAbort = null;
   aiPromptContext = null;
   el.btnAiPromptGo.disabled = false;
   el.btnAiPromptGo.textContent = '✨ Suggest';
@@ -1186,10 +1307,11 @@ function openNearbyPrompt({ lat, lng, anchorName = '', targetGroupId = null }) {
 }
 
 function commitClusters(clusters, toastMsg) {
+  const prepared = clusters.map((c) => ({ ...c, newGroupId: uid('group') }));
   commitTrip((t) => {
-    for (const c of clusters) {
+    for (const c of prepared) {
       let gid = c.targetGroupId && t.groups.some((g) => g.id === c.targetGroupId) ? c.targetGroupId : null;
-      if (!gid) { gid = uid('group'); t.groups.push({ id: gid, name: c.name.trim() || 'New Group', color: c.color }); }
+      if (!gid) { gid = c.newGroupId; t.groups.push({ id: gid, name: c.name.trim() || 'New Group', color: c.color }); }
       let nextOrder = t.places.filter((p) => p.groupId === gid).length;
       for (const pid of c.placeIds) {
         const p = t.places.find((x) => x.id === pid && !x.groupId);
@@ -1250,6 +1372,7 @@ function acceptCandidate(candId) {
       order: t.places.filter((p) => p.groupId === targetGid).length, addedBy: state.userName, ratings: {},
     });
   });
+  ensurePlaceVisible(state.trip.places.find((p) => p.id === savedId));
   focusPlaceOnMap(savedId);
   showToast(`Added "${cand.name}"`);
 }
@@ -1506,7 +1629,13 @@ function wireEvents() {
 
   el.expensesList.addEventListener('click', (e) => {
     const settle = e.target.closest('.settle-btn');
-    if (settle) return commitTrip((t) => { const x = t.expenses?.find((i) => i.id === settle.dataset.expenseId); if (x) x.settled = !x.settled; });
+    if (settle) {
+      const targetId = settle.dataset.expenseId;
+      const cur = (state.trip.expenses || []).find((i) => i.id === targetId);
+      if (!cur) return;
+      const nextSettled = !cur.settled;
+      return commitTrip((t) => { const x = t.expenses?.find((i) => i.id === targetId); if (x) x.settled = nextSettled; });
+    }
     const pill = e.target.closest('.expense-place-pill');
     if (pill) {
       if (state.activeGroupFilter !== 'all' || state.activeCategoryFilter !== 'all' || state.searchFilter) { resetFilters(); renderAll(); }
@@ -1714,6 +1843,9 @@ function wireEvents() {
     el.aiError.classList.add('hidden');
     el.btnAiConnect.disabled = true;
     el.btnAiConnect.textContent = 'Connecting…';
+    aiConnectAbort?.abort();
+    const ctrl = new AbortController();
+    aiConnectAbort = ctrl;
     try {
       const provider = ['gemini', 'claude', 'openai'].includes(el.aiProvider.value) ? el.aiProvider.value : 'gemini';
       const draft = {
@@ -1724,20 +1856,23 @@ function wireEvents() {
         mapsGrounding: provider === 'gemini' ? el.aiMapsGrounding.checked : false,
         searchGrounding: (provider === 'gemini' || provider === 'claude') ? el.aiSearchGrounding.checked : false,
       };
-      const { models, recommended } = await fetchAvailableModels(draft);
+      const { models, recommended } = await fetchAvailableModels(draft, { signal: ctrl.signal });
+      if (aiConnectAbort !== ctrl || ctrl.signal.aborted) return;
       if (!recommended) throw new Error('No compatible models were returned by this endpoint.');
       draft.model = recommended;
       aiModelsCache = { key: aiCacheKey(draft), models };
       state.aiConfig = draft;
       saveAiConfig(draft);
       el.aiApiKey.value = '';
-      closeModal(el.aiModal);
+      closeAiModal();
       renderAll();
       showToast(`AI connected (${draft.model})`);
     } catch (err) {
+      if (err?.name === 'AbortError' || ctrl.signal.aborted) return;
       el.aiError.textContent = err?.message || 'Could not connect to AI provider.';
       el.aiError.classList.remove('hidden');
     } finally {
+      if (aiConnectAbort === ctrl) aiConnectAbort = null;
       el.btnAiConnect.disabled = false;
       el.btnAiConnect.textContent = 'Connect';
     }
@@ -1781,6 +1916,9 @@ function wireEvents() {
     e.preventDefault();
     if (!aiPromptContext || !state.aiConfig) return;
     const ctx = aiPromptContext, hint = el.aiPromptInput.value.trim(), seq = ++aiReqSeq;
+    aiPromptAbort?.abort();
+    const ctrl = new AbortController();
+    aiPromptAbort = ctrl;
     el.aiPromptError.classList.add('hidden');
     el.btnAiPromptGo.disabled = true;
     el.btnAiPromptGo.textContent = 'Thinking…';
@@ -1791,6 +1929,7 @@ function wireEvents() {
           existingGroups: state.trip.groups,
           allPlaces: state.trip.places,
           userHint: hint,
+          signal: ctrl.signal,
         });
         if (seq !== aiReqSeq) return;
         const usedColors = state.trip.groups.map((g) => ({ color: g.color }));
@@ -1811,7 +1950,7 @@ function wireEvents() {
       } else if (ctx.mode === 'order') {
         const group = state.trip.groups.find((g) => g.id === ctx.groupId);
         const groupPlaces = group ? getPlacesForGroup(group.id) : [];
-        const proposal = await suggestGroupOrder(state.aiConfig, { group, groupPlaces, userHint: hint });
+        const proposal = await suggestGroupOrder(state.aiConfig, { group, groupPlaces, userHint: hint, signal: ctrl.signal });
         if (seq !== aiReqSeq) return;
         clearAiReview();
         state.aiOrderReview = { groupId: ctx.groupId, applyTimes: true, ...proposal };
@@ -1824,6 +1963,7 @@ function wireEvents() {
         const { candidates } = await suggestNearbyPlaces(state.aiConfig, {
           lat: ctx.lat, lng: ctx.lng, areaLabel: ctx.areaLabel, anchorName: ctx.anchorName,
           existingPlaces: [...state.trip.places, ...state.aiCandidates], interests: hint,
+          signal: ctrl.signal,
         });
         if (seq !== aiReqSeq) return;
         const tagged = candidates.map((c) => ({ ...c, targetGroupId: ctx.targetGroupId }));
@@ -1835,26 +1975,31 @@ function wireEvents() {
         showToast(`Added ${tagged.length} suggestion${tagged.length === 1 ? '' : 's'} — click pins to review`);
       }
     } catch (err) {
-      if (seq !== aiReqSeq) return;
+      if (seq !== aiReqSeq || err?.name === 'AbortError' || ctrl.signal.aborted) return;
       el.aiPromptError.textContent = err?.message || 'AI request failed.';
       el.aiPromptError.classList.remove('hidden');
       el.btnAiPromptGo.disabled = false;
       el.btnAiPromptGo.textContent = `✨ ${ctx.mode === 'cluster' ? 'Plan' : ctx.mode === 'order' ? 'Order' : 'Suggest'}`;
+    } finally {
+      if (aiPromptAbort === ctrl) aiPromptAbort = null;
     }
   });
 
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => {
     const id = b.dataset.close;
     if (id === 'ai-prompt-modal') return closeAiPromptModal();
+    if (id === 'ai-modal') return closeAiModal();
     const m = document.getElementById(id);
     if (m) closeModal(m);
   }));
-  [el.placeModal, el.expenseModal, el.dbModal, el.backupModal, el.aiModal].forEach((m) => bindBackdropClose(m, () => closeModal(m)));
+  [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach((m) => bindBackdropClose(m, () => closeModal(m)));
+  bindBackdropClose(el.aiModal, closeAiModal);
   bindBackdropClose(el.aiPromptModal, closeAiPromptModal);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      [el.placeModal, el.expenseModal, el.dbModal, el.backupModal, el.aiModal].forEach(closeModal);
+      [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach(closeModal);
+      if (!el.aiModal.classList.contains('hidden')) closeAiModal();
       if (!el.aiPromptModal.classList.contains('hidden')) closeAiPromptModal();
       setSettingsMenuOpen(false);
       if (!el.userModal.classList.contains('hidden')) dismissUserModal();
@@ -1877,7 +2022,7 @@ function wireEvents() {
       return showToast('Enter a valid name and coordinates (lat -90..90, lng -180..180)');
     }
     const fields = { name, lat, lng, groupId: el.placeGroup.value || null, category: el.placeCategory.value || 'sight', time: el.placeTime.value.trim(), sourceUrl: el.placeUrl.value.trim(), notes: el.placeNotes.value.trim() };
-    let savedId = id;
+    const savedId = id || uid('p');
     commitTrip((t) => {
       const existing = id && t.places.find((p) => p.id === id);
       if (existing) {
@@ -1885,11 +2030,11 @@ function wireEvents() {
         Object.assign(existing, fields);
         if (moved) existing.order = t.places.filter((p) => p.groupId === fields.groupId && p.id !== id).length;
       } else {
-        savedId = uid('p');
         t.places.push({ id: savedId, ...fields, order: t.places.filter((p) => p.groupId === fields.groupId).length, addedBy: state.userName, ratings: {} });
       }
     });
     closeModal(el.placeModal);
+    ensurePlaceVisible(state.trip.places.find((p) => p.id === savedId));
     focusPlaceOnMap(savedId);
     showToast(id ? 'Place updated' : `Added "${name}"`);
   });
@@ -1934,11 +2079,12 @@ function wireEvents() {
     if (err) { el.expenseError.textContent = err; el.expenseError.classList.remove('hidden'); return; }
 
     const fields = { from, to, amount, currency, placeId: el.expensePlace.value || null, note: el.expenseNote.value.trim() };
+    const newExpId = id || uid('e'), createdAt = Date.now();
     commitTrip((t) => {
       t.expenses = Array.isArray(t.expenses) ? t.expenses : [];
       const existing = id && t.expenses.find((x) => x.id === id);
       if (existing) Object.assign(existing, fields);
-      else t.expenses.unshift({ id: uid('e'), ...fields, settled: false, createdAt: Date.now() });
+      else t.expenses.unshift({ id: newExpId, ...fields, settled: false, createdAt });
     });
     closeModal(el.expenseModal);
     showToast(id ? 'Expense updated' : 'Expense added');
@@ -2024,7 +2170,7 @@ function wireEvents() {
     if (!state.connection || el.clearDbInput.value.trim() !== expected) return;
     el.btnConfirmClearDb.disabled = true;
     try {
-      resetFilters();
+      resetTripViewState();
       const saved = await commitTrip((t) => Object.assign(t, createEmptyTrip()));
       fitMapToVisible();
       closeModal(el.dbModal);
@@ -2059,7 +2205,7 @@ function wireEvents() {
             : 'Replace your current local trip with this JSON backup?';
           if (!window.confirm(msg)) return;
         }
-        resetFilters();
+        resetTripViewState();
         const saved = await commitTrip((t) => Object.assign(t, imported.trip));
         fitMapToVisible();
         closeModal(el.backupModal);
@@ -2084,7 +2230,8 @@ function wireEvents() {
   el.btnClearTrip.addEventListener('click', () => {
     if (state.connection || !window.confirm('Clear local storage? This removes your locally saved trip in this browser.')) return;
     clearLocalTrip();
-    resetFilters();
+    resetTripViewState();
+    latestRemoteTrip = null;
     state.trip = createEmptyTrip();
     renderAll();
     fitMapToVisible();
