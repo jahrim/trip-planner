@@ -1,5 +1,5 @@
-import { CATEGORIES } from './sampleData.js?v=33';
-import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=33';
+import { CATEGORIES } from './sampleData.js?v=35';
+import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=35';
 
 export const DEFAULT_SCOUT_SITES = 'Klook, GetYourGuide, Viator, Airbnb Experiences, Atlas Obscura, Time Out, Michelin Guide, Tabelog';
 
@@ -561,7 +561,7 @@ export async function suggestNearbyPlaces(cfg, { lat, lng, areaLabel = '', ancho
   const catRule = focusCats.length
     ? `- Focus ONLY on these categories: ${focusCats.join(', ')}.`
     : `- category MUST be one of: ${CATEGORIES.map((c) => c.id).join(', ')}.`;
-  const system = `You are a local travel scout. Suggest 4 to 6 real, notable places or activities within ${rKm} km of the target coordinates tailored to the user's interests.${webHint}
+  const system = `You are a local travel scout. Suggest 4 to 6 real, notable places or activities within ${rKm} km of the target coordinates tailored to the user's request.${webHint}
 Return ONLY valid JSON: {"reasoning":string,"places":[{"name":string,"category":string,"lat":number,"lng":number,"notes":string,"mapsUrl":string}]}
 Rules:
 - NEVER suggest any place already in existingPlaces (or obvious duplicates).
@@ -576,7 +576,7 @@ ${catRule}
     prompt: JSON.stringify({
       anchor: { name: anchorName || areaLabel || 'Selected spot', lat: +lat.toFixed(6), lng: +lng.toFixed(6), area: areaLabel, radiusKm: rKm },
       ...(focusCats.length ? { categories: focusCats } : {}),
-      interests: interests.trim() || 'Interesting local sights, activities, food, cafes, parks, or culture nearby.',
+      userInstruction: interests.trim() || 'Suggest interesting local sights, activities, food, cafes, parks, or culture nearby.',
       existingPlaces: existingPlaces.map((p) => ({ name: p.name, lat: +p.lat.toFixed(4), lng: +p.lng.toFixed(4) })),
     }),
     jsonMode: !useMaps && !useSearch,

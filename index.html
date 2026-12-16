@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=33" />
+    <link rel="stylesheet" href="./styles.css?v=35" />
   </head>
   <body>
     <div id="app" class="app-shell">
@@ -441,7 +441,7 @@ service cloud.firestore {
               </div>
             </div>
             <div class="field">
-              <label>Activities (optional)</label>
+              <label>Activities</label>
               <div id="ai-nearby-cats" class="ai-opt-chips"></div>
             </div>
           </div>
@@ -458,7 +458,7 @@ service cloud.firestore {
               </label>
             </div>
             <div class="field">
-              <label>Style (optional)</label>
+              <label>Style</label>
               <div id="ai-cluster-styles" class="ai-opt-chips">
                 <button type="button" class="opt-chip" data-opt="By area">By area</button>
                 <button type="button" class="opt-chip" data-opt="Relaxed">Relaxed</button>
@@ -484,7 +484,7 @@ service cloud.firestore {
               <span>Keep existing stop times</span>
             </label>
             <div class="field">
-              <label>Priority (optional)</label>
+              <label>Priority</label>
               <div id="ai-order-priorities" class="ai-opt-chips">
                 <button type="button" class="opt-chip" data-opt="Shortest route">Shortest route</button>
                 <button type="button" class="opt-chip" data-opt="Best time of day">Best time of day</button>
@@ -494,7 +494,7 @@ service cloud.firestore {
           </div>
 
           <div class="field">
-            <label for="ai-prompt-input" id="ai-prompt-label">Custom prompt (optional)</label>
+            <label for="ai-prompt-input" id="ai-prompt-label">Preferences</label>
             <input id="ai-prompt-input" class="text-input" type="text" autocomplete="off" />
           </div>
           <div id="ai-prompt-error" class="form-error hidden"></div>
@@ -510,6 +510,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=33"></script>
+    <script type="module" src="./src/app.js?v=35"></script>
   </body>
 </html>

@@ -1,19 +1,19 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=33';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=33';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=33';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=33';
+} from './gmaps.js?v=35';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=35';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=35';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=35';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=33';
+} from './storage.js?v=35';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=33';
+} from './ai.js?v=35';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -1378,20 +1378,20 @@ function openClusterPrompt() {
   if (!state.aiConfig) return openAiModal();
   const n = state.trip.places.filter((p) => !p.groupId).length;
   if (!n) return showToast('No places in Inbox to plan');
-  showAiPrompt({ mode: 'cluster' }, { title: `Planning (${n})`, desc: 'Ask the connected model to suggest groups for places from your inbox.', label: 'Custom prompt (optional)', placeholder: 'e.g. keep shrines in the morning, indoor spots together…', btnText: 'Plan' });
+  showAiPrompt({ mode: 'cluster' }, { title: `Planning (${n})`, desc: 'Ask the connected model to suggest groups for places from your inbox.', label: 'Preferences', placeholder: 'e.g. Relaxed days by area, keeping indoor spots together…', btnText: 'Plan' });
 }
 
 function openOrderGroupPrompt(groupId) {
   if (!state.aiConfig) return openAiModal();
   const group = state.trip.groups.find((g) => g.id === groupId);
   if (!group || getPlacesForGroup(group.id).length < 2) return showToast('Need at least 2 places in this group');
-  showAiPrompt({ mode: 'order', groupId }, { title: `Order "${group.name}"`, desc: 'Ask the connected model to suggest a visiting order for this group.', label: 'Custom prompt (optional)', placeholder: 'e.g. end near Shibuya for dinner…', btnText: 'Order' });
+  showAiPrompt({ mode: 'order', groupId }, { title: `Order "${group.name}"`, desc: 'Ask the connected model to suggest a visiting order for this group.', label: 'Preferences', placeholder: 'e.g. Beat crowds at shrines early and end near dinner…', btnText: 'Order' });
 }
 
 function openNearbyPrompt({ lat, lng, anchorName = '', targetGroupId = null }) {
   if (!state.aiConfig) return openAiModal();
   const ctx = { mode: 'nearby', lat, lng, anchorName, areaLabel: '', targetGroupId };
-  showAiPrompt(ctx, { title: anchorName ? `Near ${anchorName}` : 'Suggest nearby', desc: 'Ask the connected model to suggest new activities nearby.', label: 'Custom prompt (optional)', placeholder: 'e.g. ramen, quiet spots, open late, kid-friendly…', btnText: 'Suggest' });
+  showAiPrompt(ctx, { title: anchorName ? `Near ${anchorName}` : 'Suggest nearby', desc: 'Ask the connected model to suggest new activities nearby.', label: 'What are you looking for?', placeholder: 'e.g. Cozy late-night ramen spots away from tourist crowds…', btnText: 'Suggest' });
   reverseGeocode(lat, lng).then((area) => { if (aiPromptContext === ctx && area) ctx.areaLabel = area; }).catch(() => {});
 }
 
