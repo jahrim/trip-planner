@@ -1,5 +1,5 @@
-import { CATEGORIES } from './sampleData.js?v=35';
-import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=35';
+import { CATEGORIES } from './sampleData.js?v=42';
+import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=42';
 
 export const DEFAULT_SCOUT_SITES = 'Klook, GetYourGuide, Viator, Airbnb Experiences, Atlas Obscura, Time Out, Michelin Guide, Tabelog';
 
@@ -416,6 +416,7 @@ export async function suggestInboxClusters(cfg, { inboxPlaces, existingGroups, a
   const reuseExisting = constraints.reuseExisting !== false;
   const targetGroups = Number.isInteger(+constraints.targetGroups) && +constraints.targetGroups >= 1 ? Math.min(14, +constraints.targetGroups) : null;
   const styles = Array.isArray(constraints.styles) ? constraints.styles.filter(Boolean) : [];
+  const diverse = Boolean(constraints.diverse);
   const existingSummary = existingGroups.map((g) => ({
     id: g.id, name: g.name,
     places: allPlaces.filter((p) => p.groupId === g.id).sort((a, b) => a.order - b.order).map((p) => briefPlace(p)),
@@ -426,6 +427,7 @@ export async function suggestInboxClusters(cfg, { inboxPlaces, existingGroups, a
       : '- Create NEW groups only (always set targetGroupId: null), even if existingGroups are present.',
     targetGroups ? `- Aim for approximately ${targetGroups} group${targetGroups === 1 ? '' : 's'}.` : '',
     styles.length ? `- Prioritize these grouping preferences: ${styles.join(', ')}.` : '',
+    diverse ? '- Prioritize diverse activities within each group: mix different categories, vibes, and activity types per group rather than stacking identical types together.' : '',
   ].filter(Boolean).join('\n');
 
   const system = `You are a travel itinerary planner. Group unassigned Inbox places into logical geographic/thematic groups.
@@ -440,7 +442,7 @@ ${extraRules}
     system,
     prompt: JSON.stringify({
       userInstruction: userHint.trim() || 'Group nearby places into practical itinerary groups.',
-      constraints: { reuseExisting, ...(targetGroups ? { targetGroups } : {}), ...(styles.length ? { styles } : {}) },
+      constraints: { reuseExisting, ...(targetGroups ? { targetGroups } : {}), ...(styles.length ? { styles } : {}), ...(diverse ? { diverse: true } : {}) },
       existingGroups: existingSummary,
       inboxPlaces: inboxPlaces.map((p) => briefPlace(p, true)),
     }),
@@ -468,10 +470,12 @@ export async function suggestGroupOrder(cfg, { group, groupPlaces, userHint = ''
   const keepExistingTimes = constraints.keepExistingTimes !== false;
   const startTime = String(constraints.startTime || '').trim(), endTime = String(constraints.endTime || '').trim();
   const priorities = Array.isArray(constraints.priorities) ? constraints.priorities.filter(Boolean) : [];
+  const diverse = Boolean(constraints.diverse);
   const extraRules = [
     keepExistingTimes ? '- Respect existing stop.time unless userInstruction asks to reschedule.' : '- You may freely reschedule existing stop times for better flow.',
     startTime || endTime ? `- Schedule stops within the time window ${startTime || 'morning'} to ${endTime || 'evening'}.` : '',
     priorities.length ? `- Prioritize: ${priorities.join(', ')}.` : '',
+    diverse ? '- Prioritize diverse activity pacing: alternate activity types, vibes, and energy levels across the sequence instead of scheduling similar stops back-to-back when practical.' : '',
   ].filter(Boolean).join('\n');
 
   const system = `You are a travel itinerary planner. Order all stops in this group into the best visiting sequence and suggest realistic 24h visiting times (HH:MM).
@@ -487,7 +491,7 @@ ${extraRules}
     prompt: JSON.stringify({
       groupName: group.name,
       userInstruction: userHint.trim() || 'Minimize travel distance and schedule stops naturally across the day.',
-      constraints: { keepExistingTimes, ...(startTime ? { startTime } : {}), ...(endTime ? { endTime } : {}), ...(priorities.length ? { priorities } : {}) },
+      constraints: { keepExistingTimes, ...(startTime ? { startTime } : {}), ...(endTime ? { endTime } : {}), ...(priorities.length ? { priorities } : {}), ...(diverse ? { diverse: true } : {}) },
       stops: groupPlaces.map((p) => briefPlace(p, true)),
     }),
     jsonMode: true,
@@ -534,7 +538,7 @@ function isDuplicatePlace(cand, existing) {
   const cn = normName(cand.name);
   for (const p of existing) {
     const pn = normName(p.name);
-    if (cn && pn && (cn === pn || (cn.length >= 6 && (pn.includes(cn) || cn.includes(pn))))) return true;
+    if (cn && pn && (cn === pn || (Math.min(cn.length, pn.length) >= 6 && (` ${pn} `.includes(` ${cn} `) || ` ${cn} `.includes(` ${pn} `))))) return true;
     if (haversineKm(cand.lat, cand.lng, p.lat, p.lng) < 0.04 && (!cn || !pn || cn.split(' ')[0] === pn.split(' ')[0])) return true;
   }
   return false;
@@ -547,11 +551,16 @@ function osmMatchesPlace(name, hit, areaLabel) {
   return Boolean(matchChunk(name, [{ title: hit.name }]));
 }
 
-export async function suggestNearbyPlaces(cfg, { lat, lng, areaLabel = '', anchorName = '', existingPlaces = [], interests = '', radiusKm = 2, constraints = {}, signal }) {
-  const rKm = Number.isFinite(+radiusKm) ? Math.min(50, Math.max(0.2, +radiusKm)) : 2;
-  const maxAcceptKm = Math.max(rKm * 1.25, rKm + 0.3);
-  const osmSnapKm = Math.min(2, Math.max(0.4, rKm * 0.5));
+export async function suggestNearbyPlaces(cfg, { lat, lng, areaLabel = '', anchorName = '', existingPlaces = [], interests = '', radiusKm = 2, count = null, constraints = {}, signal }) {
+  const rKm = radiusKm == null || radiusKm === '' ? null : (Number.isFinite(+radiusKm) && +radiusKm > 0 ? +radiusKm : 2);
+  const rawCount = count ?? constraints.count;
+  const targetCount = rawCount != null && rawCount !== '' && Number.isInteger(+rawCount) && +rawCount >= 1 ? +rawCount : 5;
+  const maxAcceptKm = rKm == null ? Infinity : Math.max(rKm * 1.25, rKm + 0.3);
+  const osmSnapKm = rKm == null ? 2 : Math.min(2, Math.max(0.4, rKm * 0.5));
+  const useArea = Boolean(areaLabel && rKm != null && rKm <= 25);
   const focusCats = Array.isArray(constraints.categories) ? constraints.categories.filter((c) => VALID_CATEGORIES.has(c)) : [];
+  const diverse = Boolean(constraints.diverse);
+  const sparse = Boolean(constraints.sparse);
   const sites = String(constraints.sites ?? DEFAULT_SCOUT_SITES).trim();
   const useMaps = cfg.provider === 'gemini' && cfg.mapsGrounding !== false;
   const useSearch = (cfg.provider === 'gemini' || cfg.provider === 'claude') && Boolean(cfg.searchGrounding);
@@ -561,12 +570,23 @@ export async function suggestNearbyPlaces(cfg, { lat, lng, areaLabel = '', ancho
   const catRule = focusCats.length
     ? `- Focus ONLY on these categories: ${focusCats.join(', ')}.`
     : `- category MUST be one of: ${CATEGORIES.map((c) => c.id).join(', ')}.`;
-  const system = `You are a local travel scout. Suggest 4 to 6 real, notable places or activities within ${rKm} km of the target coordinates tailored to the user's request.${webHint}
+  const diverseRule = diverse
+    ? '\n- Prioritize diverse activities: mix distinct experience types, styles, vibes, and price points (e.g. iconic sights + hidden local gems, indoor + outdoor) rather than near-identical spots.'
+    : '';
+  const sparseRule = sparse
+    ? '\n- Keep suggestions geographically sparse: spread picks well apart across different parts of the search area instead of placing them close to each other.'
+    : '';
+  const countPhrase = `${targetCount} real, notable ${targetCount === 1 ? 'place or activity' : 'places or activities'}`;
+  const radiusPhrase = rKm != null ? `within ${rKm} km of the target coordinates` : 'around the target coordinates (no strict distance limit)';
+  const coordRule = rKm != null
+    ? `- lat and lng must be accurate decimal coordinates within ${rKm} km of the anchor.`
+    : '- lat and lng must be accurate decimal coordinates.';
+  const system = `You are a local travel scout. Suggest ${countPhrase} ${radiusPhrase} tailored to the user's request.${webHint}
 Return ONLY valid JSON: {"reasoning":string,"places":[{"name":string,"category":string,"lat":number,"lng":number,"notes":string,"mapsUrl":string}]}
 Rules:
 - NEVER suggest any place already in existingPlaces (or obvious duplicates).
 ${catRule}
-- lat and lng must be accurate decimal coordinates within ${rKm} km of the anchor.
+${coordRule}${diverseRule}${sparseRule}
 - notes: 1-2 crisp sentences explaining what it is, why it fits, and if tickets/booking apply.
 - mapsUrl: include a real Google Maps URL ONLY if grounded from Google Maps; otherwise "".
 - reasoning: 2-4 concise sentences explaining why these spots fit the prompt, local area trade-offs, and practical timing/booking caveats.`;
@@ -574,8 +594,11 @@ ${catRule}
   const res = await generateAi(cfg, {
     system,
     prompt: JSON.stringify({
-      anchor: { name: anchorName || areaLabel || 'Selected spot', lat: +lat.toFixed(6), lng: +lng.toFixed(6), area: areaLabel, radiusKm: rKm },
+      anchor: { name: anchorName || areaLabel || 'Selected spot', lat: +lat.toFixed(6), lng: +lng.toFixed(6), area: areaLabel, ...(rKm != null ? { radiusKm: rKm } : {}) },
+      count: targetCount,
       ...(focusCats.length ? { categories: focusCats } : {}),
+      ...(diverse ? { diverse: true } : {}),
+      ...(sparse ? { sparse: true } : {}),
       userInstruction: interests.trim() || 'Suggest interesting local sights, activities, food, cafes, parks, or culture nearby.',
       existingPlaces: existingPlaces.map((p) => ({ name: p.name, lat: +p.lat.toFixed(4), lng: +p.lng.toFixed(4) })),
     }),
@@ -591,42 +614,46 @@ ${catRule}
     rawPlaces = Array.isArray(parsed?.places) ? parsed.places : Array.isArray(parsed) ? parsed : [];
     reasoning = String(parsed?.reasoning || '').trim().slice(0, 1200);
   } catch (err) {
-    if (res.mapChunks.length) rawPlaces = res.mapChunks.slice(0, 6).map((c) => ({ name: c.title, category: 'sight', notes: '', mapsUrl: c.uri }));
-    else throw err;
+    if (res.mapChunks.length) {
+      rawPlaces = res.mapChunks.slice(0, targetCount).map((c) => ({ name: c.title, category: 'sight', notes: '', mapsUrl: c.uri }));
+    } else throw err;
   }
 
-  const refined = [];
-  for (const item of rawPlaces.slice(0, 6)) {
-    if (signal?.aborted) { const e = new Error('Request cancelled.'); e.name = 'AbortError'; throw e; }
+  const toProcess = rawPlaces.slice(0, targetCount + 3);
+  const refined = new Array(toProcess.length);
+  await runPool(toProcess, 4, async (item, idx) => {
     const name = String(item?.name || '').trim();
-    if (!name) continue;
+    if (!name) return;
     const chunk = matchChunk(name, res.mapChunks);
     const webChunk = matchChunk(name, res.webChunks);
     const rawUrl = String(chunk?.uri || item?.mapsUrl || '').trim();
     const sourceUrl = GMAPS_URL_RE.test(rawUrl) ? rawUrl : '';
     const webUrl = webChunk?.uri && /^https?:\/\//i.test(webChunk.uri) ? webChunk.uri : '';
 
-    let pLat = Number(item?.lat), pLng = Number(item?.lng);
+    let pLat = Number(item?.lat), pLng = Number(item?.lng), osmMatched = false;
     const llmOk = validCoords(pLat, pLng) && haversineKm(lat, lng, pLat, pLng) <= maxAcceptKm;
+    const bias = llmOk ? { lat: pLat, lng: pLng } : { lat, lng };
     const pickHit = (hits) => hits.find((h) =>
       osmMatchesPlace(name, h, areaLabel)
       && haversineKm(lat, lng, h.lat, h.lng) <= maxAcceptKm
       && (!llmOk || haversineKm(pLat, pLng, h.lat, h.lng) <= osmSnapKm)
     );
     try {
-      const hit = pickHit(await searchOsmPlaces(areaLabel ? `${name} ${areaLabel}` : name, { lat, lng }, { signal }))
-        || (!llmOk && pickHit(await searchOsmPlaces(name, { lat, lng }, { signal })));
-      if (hit) { pLat = hit.lat; pLng = hit.lng; }
+      const hit = useArea
+        ? (pickHit(await searchOsmPlaces(`${name} ${areaLabel}`, bias, { signal })) || (!llmOk && pickHit(await searchOsmPlaces(name, bias, { signal }))))
+        : pickHit(await searchOsmPlaces(name, bias, { signal }));
+      if (hit) { pLat = hit.lat; pLng = hit.lng; osmMatched = true; }
     } catch {}
 
-    if (!validCoords(pLat, pLng) || haversineKm(lat, lng, pLat, pLng) > maxAcceptKm) continue;
-    refined.push({
+    if (!validCoords(pLat, pLng) || haversineKm(lat, lng, pLat, pLng) > maxAcceptKm) return;
+    refined[idx] = {
       name, category: VALID_CATEGORIES.has(item?.category) ? item.category : 'sight',
       lat: +pLat.toFixed(6), lng: +pLng.toFixed(6), notes: String(item?.notes || '').trim().slice(0, 260),
-      sourceUrl, webUrl, grounded: Boolean(chunk?.uri), groundedWeb: Boolean(webUrl),
+      sourceUrl, webUrl, grounded: Boolean(chunk?.uri), groundedWeb: Boolean(webUrl), osmMatched,
       distanceKm: +haversineKm(lat, lng, pLat, pLng).toFixed(2),
-    });
-  }
+    };
+  }, signal);
+  if (signal?.aborted) { const e = new Error('Request cancelled.'); e.name = 'AbortError'; throw e; }
 
   const resolved = [], seen = [...existingPlaces];
   for (const item of refined) {
@@ -634,7 +661,12 @@ ${catRule}
     const cand = { id: `cand-${Date.now().toString(36)}-${resolved.length}`, ...item };
     seen.push(cand);
     resolved.push(cand);
+    if (resolved.length >= targetCount) break;
   }
-  if (!resolved.length) throw new Error(`No new places found within ${rKm} km (all were duplicates, outside the radius, or could not be located).`);
+  if (!resolved.length) {
+    throw new Error(rKm != null
+      ? `No new places found within ${rKm} km (all were duplicates, outside the radius, or could not be located).`
+      : 'No new places found (all were duplicates or could not be located).');
+  }
   return { candidates: resolved, grounded: res.groundedMaps || res.groundedWeb, reasoning, thoughts: (res.thoughts || '').slice(0, 3000) };
 }

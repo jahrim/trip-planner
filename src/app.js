@@ -1,19 +1,19 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=35';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=35';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=35';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=35';
+} from './gmaps.js?v=42';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=42';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=42';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=42';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=35';
+} from './storage.js?v=42';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=35';
+} from './ai.js?v=42';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -62,6 +62,9 @@ const state = {
   aiConfig: getSavedAiConfig(),
   aiExploreMode: false,
   aiRadiusKm: 2,
+  aiSuggestCount: 5,
+  aiDiverse: false,
+  aiSparse: false,
   aiScoutSites: DEFAULT_SCOUT_SITES,
   aiCandidates: [],
   aiLatestBatchId: null,
@@ -76,10 +79,11 @@ const state = {
   draggedPlaceId: null,
 };
 
-let map = null, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null;
-let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0;
+let map = null, mapStyleReady = false, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null, radiusFitTimer = null;
+let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0, anchorGeocodeSeq = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
 let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null, aiTestAbort = null;
+let aiAnchorMarker = null, aiPromptPrevCollapsed = null;
 const markerById = new Map();
 const candidateMarkerById = new Map();
 const runtimeModelErrors = new Map();
@@ -145,6 +149,7 @@ function resetFilters() {
 function resetTripViewState() {
   clearTimeout(focusTimer);
   resetFilters();
+  closeAiPrompt({ restoreSidebar: false });
   clearAiReview();
   clearAiCandidates();
   state.selectedPlaceId = state.openPopupPlaceId = null;
@@ -268,14 +273,18 @@ async function initMap() {
     attributionControl: { compact: true },
   });
   map.touchZoomRotate.disableRotation();
-  map.on('load', renderAiPreviewRoutes);
+  map.on('style.load', () => { mapStyleReady = true; renderAiPreviewRoutes(); renderAiExploreOverlay(); });
 
   map.on('click', (e) => {
     clearTimeout(focusTimer);
-    if (e.originalEvent?.target?.closest('.custom-pin-wrap, .maplibregl-popup, .maplibregl-ctrl')) return;
+    if (e.originalEvent?.target?.closest('.custom-pin-wrap, .ai-anchor-pin, .maplibregl-popup, .maplibregl-ctrl')) return;
     if (state.aiExploreMode) {
       setAiExploreMode(false);
       openNearbyPrompt({ lat: e.lngLat.lat, lng: e.lngLat.lng });
+      return;
+    }
+    if (aiPromptContext?.mode === 'nearby' && !state.dropPinMode) {
+      moveExploreAnchor(e.lngLat.lat, e.lngLat.lng, { fit: true });
       return;
     }
     if (!state.dropPinMode) return;
@@ -307,6 +316,7 @@ function updateCandidatesBanner() {
 function setMapMode(kind, on) {
   const isDrop = kind === 'drop';
   if (on) {
+    if (aiPromptContext) closeAiPrompt({ restoreSidebar: false });
     if (isDrop && state.aiExploreMode) setMapMode('explore', false);
     if (!isDrop && state.dropPinMode) setMapMode('drop', false);
   }
@@ -412,7 +422,7 @@ function addMapPin(store, id, lngLat, { cls, color, icon, badge, zIndex, popupHt
 }
 
 function renderAiPreviewRoutes() {
-  if (!map || !map.isStyleLoaded()) return;
+  if (!map || !mapStyleReady) return;
   const features = [], placeById = mapById(state.trip.places);
   const pushLine = (pts, color, opacity) => {
     if (pts.length >= 2) features.push({ type: 'Feature', properties: { color, opacity }, geometry: { type: 'LineString', coordinates: pts.map((p) => [p.lng, p.lat]) } });
@@ -439,6 +449,124 @@ function renderAiPreviewRoutes() {
       paint: { 'line-color': ['get', 'color'], 'line-opacity': ['get', 'opacity'], 'line-width': 3.5, 'line-dasharray': [2, 2] },
     });
   }
+}
+
+function parsePromptRadius() {
+  const raw = el.aiPromptRadius.value.trim();
+  if (raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function buildCirclePolygon(lat, lng, radiusKm, steps = 72) {
+  const R = 6371.0088, d = Math.min(radiusKm, 19900) / R;
+  const lat1 = (lat * Math.PI) / 180, lng1 = (lng * Math.PI) / 180;
+  const ring = [];
+  for (let i = 0; i <= steps; i++) {
+    const brng = (2 * Math.PI * i) / steps;
+    const sinLat2 = Math.sin(lat1) * Math.cos(d) + Math.cos(lat1) * Math.sin(d) * Math.cos(brng);
+    const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+    const lng2 = lng1 + Math.atan2(Math.sin(brng) * Math.sin(d) * Math.cos(lat1), Math.cos(d) - Math.sin(lat1) * Math.sin(lat2));
+    ring.push([(lng2 * 180) / Math.PI, (lat2 * 180) / Math.PI]);
+  }
+  return { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: {} };
+}
+
+function updateExploreCircleLayer(ctx, radiusKm) {
+  if (!map || !mapStyleReady) return;
+  const features = ctx?.mode === 'nearby' && Number.isFinite(radiusKm) && radiusKm > 0
+    ? [buildCirclePolygon(ctx.lat, ctx.lng, radiusKm)]
+    : [];
+  const data = { type: 'FeatureCollection', features };
+  const src = map.getSource('ai-explore-radius');
+  if (src) src.setData(data);
+  else if (features.length) {
+    map.addSource('ai-explore-radius', { type: 'geojson', data });
+    map.addLayer({ id: 'ai-explore-radius-fill', type: 'fill', source: 'ai-explore-radius', paint: { 'fill-color': '#4f46e5', 'fill-opacity': 0.1 } });
+    map.addLayer({
+      id: 'ai-explore-radius-line', type: 'line', source: 'ai-explore-radius',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#4f46e5', 'line-opacity': 0.75, 'line-width': 2, 'line-dasharray': [3, 2] },
+    });
+  }
+}
+
+function fitMapToExploreRadius(ctx, radiusKm) {
+  if (!map || !ctx) return;
+  const padding = getMapPadding();
+  if (!Number.isFinite(radiusKm) || radiusKm <= 0) {
+    return map.flyTo({ center: [ctx.lng, ctx.lat], zoom: Math.max(map.getZoom(), 13), duration: 400, padding });
+  }
+  if (radiusKm > 8000) {
+    return map.flyTo({ center: [ctx.lng, ctx.lat], zoom: 1, duration: 450, padding });
+  }
+  const ring = buildCirclePolygon(ctx.lat, ctx.lng, radiusKm, 36).geometry.coordinates[0];
+  const bounds = new maplibregl.LngLatBounds();
+  for (const pt of ring) bounds.extend(pt);
+  try {
+    map.fitBounds(bounds, { padding, maxZoom: 16, duration: 420 });
+  } catch {
+    map.fitBounds(bounds, { padding: 16, maxZoom: 16, duration: 420 });
+  }
+}
+
+function reverseGeocodeExploreAnchor(ctx) {
+  const seq = ++anchorGeocodeSeq;
+  ctx.areaLabel = '';
+  reverseGeocode(ctx.lat, ctx.lng).then((area) => {
+    if (seq === anchorGeocodeSeq && aiPromptContext === ctx && area) ctx.areaLabel = area;
+  }).catch(() => {});
+}
+
+function moveExploreAnchor(lat, lng, { fit = false, geocode = true } = {}) {
+  if (aiPromptContext?.mode !== 'nearby') return;
+  aiPromptContext.lat = +lat.toFixed(6);
+  aiPromptContext.lng = +lng.toFixed(6);
+  aiPromptContext.anchorName = '';
+  aiPromptContext.targetGroupId = null;
+  el.aiPromptTitle.textContent = 'Suggest nearby';
+  renderAiExploreOverlay();
+  if (geocode) reverseGeocodeExploreAnchor(aiPromptContext);
+  if (fit) {
+    const r = parsePromptRadius();
+    if (r !== undefined) fitMapToExploreRadius(aiPromptContext, r);
+  }
+}
+
+function renderAiExploreOverlay() {
+  const active = aiPromptContext?.mode === 'nearby' && map;
+  if (!active) {
+    if (aiAnchorMarker) { aiAnchorMarker.remove(); aiAnchorMarker = null; }
+    updateExploreCircleLayer(null, null);
+    return;
+  }
+  if (!aiAnchorMarker) {
+    const node = document.createElement('div');
+    node.className = 'ai-anchor-pin';
+    node.title = 'Drag to move search center';
+    aiAnchorMarker = new maplibregl.Marker({ element: node, anchor: 'center', draggable: true })
+      .setLngLat([aiPromptContext.lng, aiPromptContext.lat])
+      .addTo(map);
+    aiAnchorMarker.getElement().style.zIndex = '20';
+    aiAnchorMarker.on('drag', () => {
+      if (aiPromptContext?.mode !== 'nearby') return;
+      const ll = aiAnchorMarker.getLngLat();
+      aiPromptContext.lat = +ll.lat.toFixed(6);
+      aiPromptContext.lng = +ll.lng.toFixed(6);
+      aiPromptContext.anchorName = '';
+      aiPromptContext.targetGroupId = null;
+      el.aiPromptTitle.textContent = 'Suggest nearby';
+      updateExploreCircleLayer(aiPromptContext, parsePromptRadius());
+    });
+    aiAnchorMarker.on('dragend', () => {
+      if (aiPromptContext?.mode !== 'nearby') return;
+      const ll = aiAnchorMarker.getLngLat();
+      moveExploreAnchor(ll.lat, ll.lng, { fit: false, geocode: true });
+    });
+  } else {
+    aiAnchorMarker.setLngLat([aiPromptContext.lng, aiPromptContext.lat]);
+  }
+  updateExploreCircleLayer(aiPromptContext, parsePromptRadius());
 }
 
 function renderMap() {
@@ -512,6 +640,9 @@ function renderMap() {
     const dist = cand.distanceKm != null ? (cand.distanceKm < 1 ? `${Math.round(cand.distanceKm * 1000)}m away` : `${cand.distanceKm.toFixed(1)} km away`) : '';
     const batchTag = hasOlderBatches ? (isOlder ? 'Earlier' : 'New') : 'Suggested';
     const sub = [batchTag, dist, cand.grounded ? 'Google Maps' : '', cand.groundedWeb ? 'Web' : ''].filter(Boolean).join(' · ');
+    const unverifiedHint = cand.osmMatched
+      ? ''
+      : `<div class="popup-warn" title="${cand.grounded ? 'Place matched Google Maps, but pin coordinates were estimated by the model (not found in OpenStreetMap).' : 'Not matched in OpenStreetMap or Google Maps — coordinates and details were estimated by the model.'}">⚠ ${cand.grounded ? 'Approx. pin — check Maps' : 'Approx. location — verify on Maps'}</div>`;
     addMapPin(candidateMarkerById, cand.id, [cand.lng, cand.lat], {
       cls: `custom-pin-wrap is-candidate${isOlder ? ' is-older' : ''}`,
       color: isOlder ? '#818cf8' : '#4f46e5',
@@ -522,6 +653,7 @@ function renderMap() {
         <div class="popup-box" data-candidate-id="${esc(cand.id)}">
           <div class="popup-title">${cat.icon} ${esc(cand.name)}</div>
           <div class="popup-sub">${esc(sub)}</div>
+          ${unverifiedHint}
           ${cand.notes ? `<div class="popup-notes">${esc(cand.notes)}</div>` : ''}
           ${renderReasoningDetailsHtml(cand.batchReasoning, cand.batchThoughts, 'popup-reasoning')}
           <div class="popup-actions">
@@ -537,6 +669,7 @@ function renderMap() {
 
   updateCandidatesBanner();
   renderAiPreviewRoutes();
+  renderAiExploreOverlay();
   const entry = reopenId && (markerById.get(reopenId) || candidateMarkerById.get(reopenId));
   if (entry) {
     state.openPopupPlaceId = reopenId;
@@ -593,6 +726,7 @@ function focusPlaceOnMap(placeId) {
 function setActivePanel(panel) {
   state.activePanel = panel === 'expenses' ? 'expenses' : 'plan';
   const exp = state.activePanel === 'expenses';
+  if (exp && aiPromptContext) closeAiPrompt({ restoreSidebar: false });
   el.planView.classList.toggle('hidden', exp);
   el.expensesView.classList.toggle('hidden', !exp);
   el.tabPlan.classList.toggle('active', !exp);
@@ -784,9 +918,19 @@ function renderExpenses() {
   }).join('');
 }
 
+function syncPlanViewPanels() {
+  const prompting = Boolean(aiPromptContext);
+  const reviewing = !prompting && Boolean(state.aiClusterReview?.length || state.aiOrderReview);
+  el.addPanel.classList.toggle('hidden', prompting);
+  el.planFilters.classList.toggle('hidden', prompting || !state.filtersVisible);
+  el.aiPromptPanel.classList.toggle('hidden', !prompting);
+  el.aiReviewPanel.classList.toggle('hidden', !reviewing);
+  el.placesList.classList.toggle('hidden', prompting || reviewing);
+}
+
 function renderFilterToggle() {
   const v = state.filtersVisible;
-  el.planFilters.classList.toggle('hidden', !v);
+  syncPlanViewPanels();
   el.btnToggleFilters.classList.toggle('active', v);
   el.btnToggleFilters.setAttribute('aria-pressed', String(v));
   el.btnToggleFilters.title = v ? 'Hide filters' : 'Show filters';
@@ -830,8 +974,7 @@ function renderAiReview() {
   }
 
   const reviewing = Boolean(state.aiClusterReview?.length || state.aiOrderReview);
-  el.aiReviewPanel.classList.toggle('hidden', !reviewing);
-  el.placesList.classList.toggle('hidden', reviewing);
+  syncPlanViewPanels();
   if (!reviewing) { el.aiReviewPanel.innerHTML = ''; return; }
 
   if (state.aiClusterReview?.length) {
@@ -1323,14 +1466,23 @@ function closeAiModal() {
   closeModal(el.aiModal);
 }
 
-function closeAiPromptModal() {
+function closeAiPrompt({ restoreSidebar = true } = {}) {
+  clearTimeout(radiusFitTimer);
   aiReqSeq++;
   aiPromptAbort?.abort();
   aiPromptAbort = null;
+  const wasCollapsed = aiPromptPrevCollapsed;
+  aiPromptPrevCollapsed = null;
   aiPromptContext = null;
   el.btnAiPromptGo.disabled = false;
   el.btnAiPromptGo.textContent = '✨ Suggest';
-  closeModal(el.aiPromptModal);
+  renderAiExploreOverlay();
+  syncPlanViewPanels();
+  if (isMobile()) {
+    if (Number.isFinite(state.sheetHeight)) applySheetHeight(state.sheetHeight, { persist: false });
+    else el.workspace?.style.removeProperty('--sheet-h');
+  }
+  if (restoreSidebar && wasCollapsed) setSidebarCollapsed(true);
 }
 
 function getActiveChips(container) {
@@ -1338,6 +1490,12 @@ function getActiveChips(container) {
 }
 
 function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
+  clearTimeout(radiusFitTimer);
+  aiReqSeq++;
+  aiPromptAbort?.abort();
+  aiPromptAbort = null;
+  const wasCollapsed = state.sidebarCollapsed;
+  if (!aiPromptContext) aiPromptPrevCollapsed = wasCollapsed;
   aiPromptContext = ctx;
   el.aiPromptTitle.textContent = title;
   el.aiPromptDesc.textContent = desc;
@@ -1348,9 +1506,13 @@ function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
   el.aiOptNearby.classList.toggle('hidden', mode !== 'nearby');
   el.aiOptCluster.classList.toggle('hidden', mode !== 'cluster');
   el.aiOptOrder.classList.toggle('hidden', mode !== 'order');
+  el.aiOptDiverse.checked = state.aiDiverse;
+  el.aiOptSparseRow.classList.toggle('hidden', mode !== 'nearby');
+  el.aiOptSparse.checked = state.aiSparse;
   el.aiPromptForm.querySelectorAll('.opt-chip.active').forEach((b) => b.classList.remove('active'));
   if (mode === 'nearby') {
-    el.aiPromptRadius.value = String(state.aiRadiusKm);
+    el.aiPromptRadius.value = state.aiRadiusKm == null ? '' : String(state.aiRadiusKm);
+    el.aiPromptCount.value = String(state.aiSuggestCount);
     const webOn = Boolean(state.aiConfig && (state.aiConfig.provider === 'gemini' || state.aiConfig.provider === 'claude') && state.aiConfig.searchGrounding);
     el.aiNearbySitesField.classList.toggle('hidden', !webOn);
     if (webOn) el.aiNearbySites.value = state.aiScoutSites;
@@ -1370,8 +1532,23 @@ function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
   setErr(el.aiPromptError);
   el.btnAiPromptGo.disabled = false;
   el.btnAiPromptGo.textContent = `✨ ${btnText}`;
-  el.aiPromptModal.classList.remove('hidden');
-  el.aiPromptInput.focus();
+  setActivePanel('plan');
+  if (isMobile()) {
+    const cap = Math.max(MIN_SHEET_H, Math.floor((el.workspace?.clientHeight || window.innerHeight) * 0.5));
+    if ((el.sidebar?.offsetHeight || 0) > cap) applySheetHeight(cap, { persist: false });
+  }
+  syncPlanViewPanels();
+  el.aiPromptScroll.scrollTop = 0;
+  renderAiExploreOverlay();
+  const fitNow = () => {
+    if (aiPromptContext !== ctx) return;
+    if (mode === 'nearby') fitMapToExploreRadius(ctx, parsePromptRadius());
+    else if (mode === 'cluster') fitMapToPoints(state.trip.places.filter((p) => !p.groupId));
+    else if (mode === 'order') fitMapToPoints(getPlacesForGroup(ctx.groupId));
+  };
+  if (wasCollapsed) radiusFitTimer = setTimeout(fitNow, 280);
+  else fitNow();
+  if (!isMobile()) el.aiPromptInput.focus();
 }
 
 function openClusterPrompt() {
@@ -1390,9 +1567,9 @@ function openOrderGroupPrompt(groupId) {
 
 function openNearbyPrompt({ lat, lng, anchorName = '', targetGroupId = null }) {
   if (!state.aiConfig) return openAiModal();
-  const ctx = { mode: 'nearby', lat, lng, anchorName, areaLabel: '', targetGroupId };
+  const ctx = { mode: 'nearby', lat: +lat.toFixed(6), lng: +lng.toFixed(6), anchorName, areaLabel: '', targetGroupId };
   showAiPrompt(ctx, { title: anchorName ? `Near ${anchorName}` : 'Suggest nearby', desc: 'Ask the connected model to suggest new activities nearby.', label: 'What are you looking for?', placeholder: 'e.g. Cozy late-night ramen spots away from tourist crowds…', btnText: 'Suggest' });
-  reverseGeocode(lat, lng).then((area) => { if (aiPromptContext === ctx && area) ctx.areaLabel = area; }).catch(() => {});
+  reverseGeocodeExploreAnchor(ctx);
 }
 
 function commitClusters(clusters, toastMsg) {
@@ -1976,6 +2153,11 @@ function wireEvents() {
     if (!state.aiConfig || !['gemini', 'claude'].includes(state.aiConfig.provider)) return;
     state.aiConfig = { ...state.aiConfig, mapsGrounding: state.aiConfig.provider === 'gemini' ? el.aiConnectedGrounding.checked : false, searchGrounding: el.aiConnectedSearch.checked };
     saveAiConfig(state.aiConfig);
+    if (aiPromptContext?.mode === 'nearby') {
+      const webOn = Boolean(state.aiConfig.searchGrounding);
+      el.aiNearbySitesField.classList.toggle('hidden', !webOn);
+      if (webOn && !el.aiNearbySites.value.trim()) el.aiNearbySites.value = state.aiScoutSites;
+    }
   };
   on(el.aiConnectedGrounding, 'change', saveConnectedGrounding);
   on(el.aiConnectedSearch, 'change', saveConnectedGrounding);
@@ -1984,6 +2166,7 @@ function wireEvents() {
     state.aiConfig = aiModelsCache = null;
     saveAiConfig(null);
     setAiExploreMode(false);
+    closeAiPrompt();
     clearAiCandidates();
     clearAiReview();
     closeAiModal();
@@ -1991,27 +2174,46 @@ function wireEvents() {
     showToast('AI disconnected');
   });
 
+  on(el.btnAiPromptClose, 'click', () => closeAiPrompt());
+  on(el.btnAiPromptCancel, 'click', () => closeAiPrompt());
+  on(el.aiOptDiverse, 'change', () => { state.aiDiverse = el.aiOptDiverse.checked; });
+  on(el.aiOptSparse, 'change', () => { state.aiSparse = el.aiOptSparse.checked; });
+  on(el.aiPromptRadius, 'input', () => {
+    if (aiPromptContext?.mode !== 'nearby') return;
+    renderAiExploreOverlay();
+    clearTimeout(radiusFitTimer);
+    const r = parsePromptRadius();
+    if (r !== undefined) radiusFitTimer = setTimeout(() => { if (aiPromptContext?.mode === 'nearby') fitMapToExploreRadius(aiPromptContext, r); }, 240);
+  });
+
   on(el.aiPromptForm, 'click', (e) => { e.target.closest('.opt-chip')?.classList.toggle('active'); });
   on(el.aiPromptForm, 'submit', async (e) => {
     e.preventDefault();
     if (!aiPromptContext || !state.aiConfig) return;
     const ctx = aiPromptContext, hint = el.aiPromptInput.value.trim(), seq = ++aiReqSeq;
+    const diverse = el.aiOptDiverse.checked;
+    state.aiDiverse = diverse;
     let radiusKm = state.aiRadiusKm, constraints = {};
     if (ctx.mode === 'nearby') {
-      const rawR = el.aiPromptRadius.value.trim();
-      radiusKm = rawR === '' ? 2 : parseFloat(rawR);
-      if (!Number.isFinite(radiusKm) || radiusKm < 0.2 || radiusKm > 50) return setErr(el.aiPromptError, 'Enter a radius between 0.2 and 50 km.');
+      radiusKm = parsePromptRadius();
+      if (radiusKm === undefined) return setErr(el.aiPromptError, 'Enter a radius greater than 0 km (or leave blank for Any).');
+      const rawC = el.aiPromptCount.value.trim();
+      const count = rawC === '' ? 5 : Number(rawC);
+      if (!Number.isInteger(count) || count < 1) return setErr(el.aiPromptError, 'Enter a whole number of suggestions (at least 1).');
       state.aiRadiusKm = radiusKm;
+      state.aiSuggestCount = count;
+      const sparse = el.aiOptSparse.checked;
+      state.aiSparse = sparse;
       const webOn = !el.aiNearbySitesField.classList.contains('hidden');
       const sites = webOn ? el.aiNearbySites.value.trim() : state.aiScoutSites;
       if (webOn) state.aiScoutSites = sites;
-      constraints = { categories: getActiveChips(el.aiNearbyCats), sites };
+      constraints = { count, diverse, sparse, categories: getActiveChips(el.aiNearbyCats), sites };
     } else if (ctx.mode === 'cluster') {
       const rawN = el.aiClusterCount.value.trim(), targetGroups = rawN === '' ? null : Number(rawN);
       if (rawN !== '' && (!Number.isInteger(targetGroups) || targetGroups < 1 || targetGroups > 14)) return setErr(el.aiPromptError, 'Enter between 1 and 14 groups (or leave blank for Auto).');
-      constraints = { targetGroups, reuseExisting: el.aiClusterReuse.checked, styles: getActiveChips(el.aiClusterStyles) };
+      constraints = { targetGroups, diverse, reuseExisting: el.aiClusterReuse.checked, styles: getActiveChips(el.aiClusterStyles) };
     } else if (ctx.mode === 'order') {
-      constraints = { startTime: el.aiOrderStart.value.trim().slice(0, 10), endTime: el.aiOrderEnd.value.trim().slice(0, 10), keepExistingTimes: el.aiOrderKeepTimes.checked, priorities: getActiveChips(el.aiOrderPriorities) };
+      constraints = { startTime: el.aiOrderStart.value.trim().slice(0, 10), endTime: el.aiOrderEnd.value.trim().slice(0, 10), diverse, keepExistingTimes: el.aiOrderKeepTimes.checked, priorities: getActiveChips(el.aiOrderPriorities) };
     }
     aiPromptAbort?.abort();
     const ctrl = new AbortController();
@@ -2036,7 +2238,7 @@ function wireEvents() {
         clearAiReview();
         state.aiClusterReview = colored;
         state.aiClusterMeta = { reasoning, thoughts };
-        closeAiPromptModal();
+        closeAiPrompt({ restoreSidebar: false });
         setActivePanel('plan');
         renderAll();
         const placeById = mapById(state.trip.places);
@@ -2048,7 +2250,7 @@ function wireEvents() {
         if (seq !== aiReqSeq) return;
         clearAiReview();
         state.aiOrderReview = { groupId: ctx.groupId, applyTimes: true, ...proposal };
-        closeAiPromptModal();
+        closeAiPrompt({ restoreSidebar: false });
         setActivePanel('plan');
         renderAll();
         fitMapToPoints(groupPlaces);
@@ -2063,10 +2265,12 @@ function wireEvents() {
         state.aiLatestBatchId = batchId;
         const tagged = candidates.map((c) => ({ ...c, batchId, targetGroupId: ctx.targetGroupId, batchReasoning: reasoning, batchThoughts: thoughts }));
         state.aiCandidates = [...state.aiCandidates, ...tagged];
-        closeAiPromptModal();
-        if (isMobile()) setSidebarCollapsed(true);
+        const collapseAfter = isMobile() || Boolean(aiPromptPrevCollapsed);
+        closeAiPrompt({ restoreSidebar: false });
+        if (collapseAfter) setSidebarCollapsed(true);
         renderMap();
-        fitMapToPoints([{ lat: ctx.lat, lng: ctx.lng }, ...tagged]);
+        if (collapseAfter) setTimeout(() => fitMapToPoints([{ lat: ctx.lat, lng: ctx.lng }, ...tagged]), 280);
+        else fitMapToPoints([{ lat: ctx.lat, lng: ctx.lng }, ...tagged]);
         showToast(`Added ${tagged.length} new suggestion${tagged.length === 1 ? '' : 's'} — click pins to review`);
       }
     } catch (err) {
@@ -2091,20 +2295,18 @@ function wireEvents() {
 
   document.querySelectorAll('[data-close]').forEach((b) => on(b, 'click', () => {
     const id = b.dataset.close;
-    if (id === 'ai-prompt-modal') return closeAiPromptModal();
     if (id === 'ai-modal') return closeAiModal();
     const m = document.getElementById(id);
     if (m) closeModal(m);
   }));
   [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach((m) => bindBackdropClose(m, () => closeModal(m)));
   bindBackdropClose(el.aiModal, closeAiModal);
-  bindBackdropClose(el.aiPromptModal, closeAiPromptModal);
 
   on(document, 'keydown', (e) => {
     if (e.key === 'Escape') {
       [el.placeModal, el.expenseModal, el.dbModal, el.backupModal].forEach(closeModal);
       if (!el.aiModal.classList.contains('hidden')) closeAiModal();
-      if (!el.aiPromptModal.classList.contains('hidden')) closeAiPromptModal();
+      if (aiPromptContext) closeAiPrompt();
       setSettingsMenuOpen(false);
       if (!el.userModal.classList.contains('hidden')) dismissUserModal();
       closeOtherPopups();
