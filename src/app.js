@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=62';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=62';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=62';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=62';
-import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=62';
+} from './gmaps.js?v=65';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=65';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=65';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=65';
+import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=65';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=62';
+} from './storage.js?v=65';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=62';
+} from './ai.js?v=65';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -57,6 +57,7 @@ const state = {
   expenseSort: 'insertion',
   activeGroupFilter: 'all',
   activeCategoryFilter: 'all',
+  placeSort: 'default',
   filtersVisible: false,
   searchFilter: '',
   selectedPlaceId: null,
@@ -147,6 +148,7 @@ async function commitTrip(mutator) {
 function resetFilters() {
   state.activeGroupFilter = 'all';
   state.activeCategoryFilter = 'all';
+  state.placeSort = 'default';
   state.searchFilter = '';
   el.smartInput.value = '';
   el.btnClearSearch.classList.add('hidden');
@@ -210,7 +212,19 @@ function getVisiblePlaces() {
     list = list.filter((p) => placeHaystack(p, gMap.get(p.groupId)).includes(q));
   }
   const rank = new Map(getSortedGroups().map((g, i) => [g.id, (isGroupForToday(g.name) ? 0 : 10000) + i]));
-  return list.sort((a, b) => ((rank.get(a.groupId) ?? 99999) - (rank.get(b.groupId) ?? 99999)) || (a.order - b.order));
+  const byDefault = (a, b) => ((rank.get(a.groupId) ?? 99999) - (rank.get(b.groupId) ?? 99999)) || (a.order - b.order);
+  if (state.placeSort === 'rating-desc' || state.placeSort === 'rating-asc') {
+    const dir = state.placeSort === 'rating-desc' ? -1 : 1;
+    const stats = new Map(list.map((p) => [p.id, getRatingStats(p)]));
+    return list.sort((a, b) => {
+      const sa = stats.get(a.id), sb = stats.get(b.id);
+      if ((sa.count > 0) !== (sb.count > 0)) return sa.count > 0 ? -1 : 1;
+      if (sa.count > 0 && sa.avg !== sb.avg) return (sa.avg - sb.avg) * dir;
+      if (sa.count !== sb.count) return sb.count - sa.count;
+      return byDefault(a, b);
+    });
+  }
+  return list.sort(byDefault);
 }
 
 function getGroupMeta() {
@@ -1069,12 +1083,12 @@ function renderPlacesList() {
   const visible = getVisiblePlaces();
   if (!visible.length) {
     el.placesList.innerHTML = state.searchFilter
-      ? `<div class="empty-state"><strong>No saved matches for “${esc(state.searchFilter)}”</strong>Press <strong>Add</strong> (or Enter) to search OpenStreetMap and add it.</div>`
+      ? `<div class="empty-state"><strong>No saved matches for “${esc(state.searchFilter)}”</strong>Press <strong>+</strong> (or Enter) to search OpenStreetMap and add it.</div>`
       : '<div class="empty-state"><strong>No places yet</strong>Search, paste a Google Maps link, or drop a pin.</div>';
     return;
   }
 
-  const draggable = state.activeGroupFilter !== 'all' && state.activeGroupFilter !== 'unassigned' && state.activeCategoryFilter === 'all' && !state.searchFilter;
+  const draggable = state.activeGroupFilter !== 'all' && state.activeGroupFilter !== 'unassigned' && state.activeCategoryFilter === 'all' && !state.searchFilter && state.placeSort === 'default';
   const { stopNumberById, todayGroupIds } = getGroupMeta();
 
   el.placesList.innerHTML = visible.map((p) => {
@@ -1188,6 +1202,17 @@ function renderFilterToggle() {
   el.btnToggleFilters.title = v ? 'Hide filters' : 'Show filters';
   el.btnToggleFilters.setAttribute('aria-label', v ? 'Hide filters' : 'Show filters');
   el.filterActiveDot.classList.toggle('hidden', v || (state.activeGroupFilter === 'all' && state.activeCategoryFilter === 'all'));
+  const sort = state.placeSort, sortActive = sort !== 'default';
+  const sortTip = sort === 'rating-desc' ? 'Sorted by highest rating (click for lowest)'
+    : sort === 'rating-asc' ? 'Sorted by lowest rating (click for default order)'
+    : 'Sort by rating';
+  el.btnSortPlaces.classList.toggle('active', sortActive);
+  el.btnSortPlaces.setAttribute('aria-pressed', String(sortActive));
+  el.btnSortPlaces.title = sortTip;
+  el.btnSortPlaces.setAttribute('aria-label', sortTip);
+  el.sortIconDefault.classList.toggle('hidden', sortActive);
+  el.sortIconActive.classList.toggle('hidden', !sortActive);
+  if (sortActive) el.sortIconActive.textContent = sort === 'rating-desc' ? '★↓' : '★↑';
 }
 
 function renderAiReview() {
@@ -2245,6 +2270,13 @@ function wireEvents() {
 
   // Smart search / URL bar & filters
   on(el.btnSmartAdd, 'click', handleSmartAdd);
+  on(el.btnSortPlaces, 'click', () => {
+    const order = ['default', 'rating-desc', 'rating-asc'];
+    state.placeSort = order[(order.indexOf(state.placeSort) + 1) % order.length];
+    renderFilterToggle();
+    renderPlacesList();
+    showToast(state.placeSort === 'rating-desc' ? 'Sorted by highest rating' : state.placeSort === 'rating-asc' ? 'Sorted by lowest rating' : 'Default order', 1800);
+  });
   on(el.btnToggleFilters, 'click', () => { state.filtersVisible = !state.filtersVisible; renderFilterToggle(); });
   on(el.btnClearSearch, 'click', () => { clearSearchInput(); el.smartInput.focus(); });
   on(el.smartInput, 'keydown', (e) => {
