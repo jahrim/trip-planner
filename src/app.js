@@ -1085,16 +1085,18 @@ function renderCategoryBar() {
     .join('');
 }
 
+function pickDefaultBulkTarget() {
+  const groups = getSortedGroups();
+  const curGid = activeGroupOrNull();
+  const otherGroup = groups.find((g) => g.id !== curGid);
+  return otherGroup ? otherGroup.id : (state.activeGroupFilter === 'unassigned' ? '__new__' : '');
+}
+
 function setSelectMode(on) {
   state.selectMode = Boolean(on);
   state.selectedPlaceIds.clear();
   lastSelectedBulkId = null;
-  if (state.selectMode) {
-    const groups = getSortedGroups();
-    const curGid = activeGroupOrNull();
-    const otherGroup = groups.find((g) => g.id !== curGid);
-    state.bulkTargetGroupId = otherGroup ? otherGroup.id : (state.activeGroupFilter === 'unassigned' ? '__new__' : '');
-  }
+  if (state.selectMode) state.bulkTargetGroupId = pickDefaultBulkTarget();
   syncPlanViewPanels();
   renderPlacesList();
   if (state.selectMode) el.bulkMovePills.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1106,8 +1108,9 @@ function getVisibleSelectedPlaces(visible = getVisiblePlaces()) {
 
 function renderBulkBar(visible = getVisiblePlaces()) {
   if (!state.selectMode) return;
-  const existingIds = new Set(state.trip.places.map((p) => p.id));
-  for (const id of [...state.selectedPlaceIds]) if (!existingIds.has(id)) state.selectedPlaceIds.delete(id);
+  const visibleIds = new Set(visible.map((p) => p.id));
+  for (const id of [...state.selectedPlaceIds]) if (!visibleIds.has(id)) state.selectedPlaceIds.delete(id);
+  if (lastSelectedBulkId && !visibleIds.has(lastSelectedBulkId)) lastSelectedBulkId = null;
 
   const groups = getSortedGroups();
   const validVals = new Set(['', '__new__', ...groups.map((g) => g.id)]);
@@ -2211,10 +2214,17 @@ function wireEvents() {
     const btn = e.target.closest('.group-tab');
     if (!btn) return;
     const next = btn.dataset.groupFilter;
+    const changed = next !== state.activeGroupFilter;
     if (document.activeElement === el.groupNameInput) el.groupNameInput.blur();
     if (state.aiOrderReview && state.aiOrderReview.groupId !== next) state.aiOrderReview = null;
     state.activeGroupFilter = next;
+    if (changed && state.selectMode) {
+      state.selectedPlaceIds.clear();
+      lastSelectedBulkId = null;
+      state.bulkTargetGroupId = pickDefaultBulkTarget();
+    }
     renderAll();
+    if (changed && state.selectMode) el.bulkMovePills.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     fitMapToVisible();
   });
 
@@ -2454,7 +2464,9 @@ function wireEvents() {
     while (used.has(`Group ${n}`)) n++;
     const id = uid('group');
     state.activeGroupFilter = id;
+    if (state.selectMode) { state.selectedPlaceIds.clear(); lastSelectedBulkId = null; }
     commitTrip((t) => t.groups.push({ id, name: `Group ${n}`, color: pickNextGroupColor(t.groups) }));
+    if (state.selectMode) { state.bulkTargetGroupId = pickDefaultBulkTarget(); renderBulkBar(); }
     showToast(`Added Group ${n}`);
   });
   on(el.groupHeaderDot, 'click', () => {
@@ -2480,7 +2492,9 @@ function wireEvents() {
     const gid = state.activeGroupFilter, group = state.trip.groups.find((g) => g.id === gid);
     if (!group || !window.confirm(`Remove "${group.name}"? Its places will be moved to Inbox.`)) return;
     state.activeGroupFilter = 'all';
+    if (state.selectMode) { state.selectedPlaceIds.clear(); lastSelectedBulkId = null; }
     commitTrip((t) => { t.groups = t.groups.filter((g) => g.id !== gid); t.places.forEach((p) => { if (p.groupId === gid) p.groupId = null; }); });
+    if (state.selectMode) { state.bulkTargetGroupId = pickDefaultBulkTarget(); renderBulkBar(); }
     showToast(`Removed ${group.name}`);
   });
 

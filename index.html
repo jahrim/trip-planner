@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=70" />
+    <link rel="stylesheet" href="./styles.css?v=71" />
   </head>
   <body>
     <div class="app-shell">
@@ -39,6 +39,7 @@
                 <div id="group-tabs" class="group-tabs" role="tablist"></div>
                 <button id="btn-add-group" class="add-group-btn" type="button" title="Add group">+ Group</button>
               </section>
+              <section id="category-bar" class="category-bar"></section>
               <section id="group-header" class="group-header hidden">
                 <div class="group-header-info">
                   <button id="group-header-dot" class="group-dot group-dot-btn" type="button" title="Change group color" aria-label="Change group color"></button>
@@ -51,7 +52,6 @@
                   <button id="btn-delete-group" class="danger-link" type="button" title="Remove group">Remove</button>
                 </div>
               </section>
-              <section id="category-bar" class="category-bar"></section>
             </div>
 
             <section id="ai-prompt-panel" class="ai-prompt-panel hidden" aria-labelledby="ai-prompt-title">
@@ -157,7 +157,6 @@
               </form>
             </section>
             <section id="ai-review-panel" class="ai-review-panel hidden" aria-live="polite"></section>
-            <section id="places-list" class="places-list" aria-live="polite"></section>
             <div id="bulk-bar" class="bulk-bar hidden">
               <div class="bulk-bar-top">
                 <span id="bulk-count" class="bulk-count">0 selected</span>
@@ -172,6 +171,7 @@
                 <button id="btn-bulk-delete" class="danger-btn bulk-btn" type="button" title="Delete selected places" aria-label="Delete selected places" disabled><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5m-6.5 0 .7 8.4a1.2 1.2 0 0 0 1.2 1.1h5.2a1.2 1.2 0 0 0 1.2-1.1l.7-8.4M6.5 7.5v3.8M9.5 7.5v3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
               </div>
             </div>
+            <section id="places-list" class="places-list" aria-live="polite"></section>
           </div>
 
           <div id="expenses-view" class="panel-view hidden">
@@ -558,6 +558,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=70"></script>
+    <script type="module" src="./src/app.js?v=71"></script>
   </body>
 </html>

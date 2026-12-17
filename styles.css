@@ -256,12 +256,13 @@ select.text-input { height: 36px; text-overflow: ellipsis; }
 }
 .select-check.checked { background: var(--accent); border-color: var(--accent); color: #fff; }
 .bulk-bar {
-  flex-shrink: 0; padding: 9px 12px; background: var(--surface); border-top: 1px solid var(--border);
-  box-shadow: 0 -4px 14px rgba(15, 23, 42, 0.06); display: flex; flex-direction: column; gap: 7px;
+  position: relative; z-index: 2; flex-shrink: 0; padding: 9px 12px; background: #f5f7ff;
+  border-bottom: 1px solid #dbe3fe; box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
+  display: flex; flex-direction: column; gap: 7px;
 }
 .bulk-bar-top, .bulk-top-actions, .bulk-bar-actions { display: flex; align-items: center; gap: 6px; }
 .bulk-bar-top { justify-content: space-between; }
-.bulk-count { font-size: 12.5px; font-weight: 700; color: var(--text); }
+.bulk-count { font-size: 12.5px; font-weight: 700; color: var(--accent); }
 .bulk-pills { gap: 5px; padding-right: 14px; }
 .bulk-pills .group-tab { padding: 5px 10px; font-size: 12px; }
 .bulk-pills .bulk-new-pill { border-style: dashed; color: var(--accent); border-color: var(--border-strong); }
