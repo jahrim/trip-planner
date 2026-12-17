@@ -1,5 +1,5 @@
-import { CATEGORIES } from './sampleData.js?v=42';
-import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=42';
+import { CATEGORIES } from './sampleData.js?v=48';
+import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=48';
 
 export const DEFAULT_SCOUT_SITES = 'Klook, GetYourGuide, Viator, Airbnb Experiences, Atlas Obscura, Time Out, Michelin Guide, Tabelog';
 
@@ -9,32 +9,32 @@ const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const ANTHROPIC_BASE = 'https://api.anthropic.com/v1';
 const VALID_CATEGORIES = new Set(CATEGORIES.map((c) => c.id));
 const VALID_PROVIDERS = new Set(['gemini', 'claude', 'openai']);
-const ANTHROPIC_HEADERS = (apiKey) => ({
-  'x-api-key': apiKey,
-  'anthropic-version': '2023-06-01',
-  'anthropic-dangerous-direct-browser-access': 'true',
+const ANTHROPIC_HEADERS = (apiKey) => ({ 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' });
+const openAiHeaders = (apiKey, baseUrl) => ({
+  'Content-Type': 'application/json',
+  Authorization: `Bearer ${apiKey}`,
+  ...(/openrouter\.ai/i.test(baseUrl) ? { 'X-Title': 'Trip Planner' } : {}),
 });
+const readJson = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
+const writeJson = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const mkStatus = (ok = true, tested = false, precheckFailed = false, error = '') => ({ ok, tested, precheckFailed, error });
 
 export function getSavedAiConfig() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(AI_CONFIG_KEY) || 'null');
-    if (!raw || typeof raw !== 'object' || !VALID_PROVIDERS.has(raw.provider) || !raw.apiKey) return null;
-    return {
-      provider: raw.provider,
-      apiKey: String(raw.apiKey).trim(),
-      model: String(raw.model || '').trim(),
-      baseUrl: String(raw.baseUrl || '').trim().replace(/\/+$/, ''),
-      mapsGrounding: raw.mapsGrounding !== false,
-      searchGrounding: Boolean(raw.searchGrounding),
-    };
-  } catch { return null; }
+  const raw = readJson(AI_CONFIG_KEY);
+  if (!raw || typeof raw !== 'object' || !VALID_PROVIDERS.has(raw.provider) || !raw.apiKey) return null;
+  return {
+    provider: raw.provider,
+    apiKey: String(raw.apiKey).trim(),
+    model: String(raw.model || '').trim(),
+    baseUrl: String(raw.baseUrl || '').trim().replace(/\/+$/, ''),
+    mapsGrounding: raw.mapsGrounding !== false,
+    searchGrounding: Boolean(raw.searchGrounding),
+  };
 }
 
 export function saveAiConfig(cfg) {
-  try {
-    if (cfg) localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(cfg));
-    else { localStorage.removeItem(AI_CONFIG_KEY); localStorage.removeItem(AI_MODELS_CACHE_KEY); }
-  } catch {}
+  writeJson(AI_CONFIG_KEY, cfg || null);
+  if (!cfg) writeJson(AI_MODELS_CACHE_KEY, null);
 }
 
 function hashStr(s) {
@@ -47,17 +47,12 @@ export const aiCacheKey = (c) =>
   c ? `${c.provider}|${String(c.baseUrl || '').replace(/\/+$/, '')}|${hashStr(String(c.apiKey || ''))}` : '';
 
 export function getSavedModelsCache(cfg) {
-  try {
-    const raw = JSON.parse(localStorage.getItem(AI_MODELS_CACHE_KEY) || 'null');
-    if (!raw || raw.key !== aiCacheKey(cfg) || !Array.isArray(raw.models) || typeof raw.statuses !== 'object') return null;
-    return { key: raw.key, models: raw.models.filter((m) => typeof m === 'string' && m), statuses: raw.statuses || {} };
-  } catch { return null; }
+  const raw = readJson(AI_MODELS_CACHE_KEY);
+  if (!raw || raw.key !== aiCacheKey(cfg) || !Array.isArray(raw.models) || typeof raw.statuses !== 'object') return null;
+  return { key: raw.key, models: raw.models.filter((m) => typeof m === 'string' && m), statuses: raw.statuses || {} };
 }
 
-export function saveModelsCache(cache) {
-  try { cache ? localStorage.setItem(AI_MODELS_CACHE_KEY, JSON.stringify(cache)) : localStorage.removeItem(AI_MODELS_CACHE_KEY); }
-  catch {}
-}
+export const saveModelsCache = (cache) => writeJson(AI_MODELS_CACHE_KEY, cache || null);
 
 function haversineKm(lat1, lng1, lat2, lng2) {
   const rad = Math.PI / 180, dLat = (lat2 - lat1) * rad, dLng = (lng2 - lng1) * rad;
@@ -71,8 +66,8 @@ const normName = (s) =>
 const briefPlace = (p, withMeta = false) => ({
   ...(withMeta ? { id: p.id } : {}),
   name: p.name,
-  lat: +p.lat.toFixed(5),
-  lng: +p.lng.toFixed(5),
+  lat: +(+p.lat).toFixed(5),
+  lng: +(+p.lng).toFixed(5),
   category: p.category,
   ...(withMeta ? { time: p.time || '', notes: p.notes ? p.notes.slice(0, 100) : '' } : {}),
 });
@@ -200,24 +195,21 @@ async function probeModel(cfg, model, mode, signal) {
   }
   if (!isPre) {
     const baseUrl = normalizeBaseUrl(cfg.baseUrl);
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` };
-    if (/openrouter\.ai/i.test(baseUrl)) headers['X-Title'] = 'Trip Planner';
     await fetchJson(`${baseUrl}/chat/completions`, {
-      method: 'POST', headers,
+      method: 'POST', headers: openAiHeaders(apiKey, baseUrl),
       body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ok' }] }), signal,
     }, 'AI endpoint error', 10000);
   }
 }
 
 async function precheckModels(cfg, models, { signal } = {}) {
-  const statuses = {};
-  for (const m of models) statuses[m] = { ok: true, tested: false, precheckFailed: false, error: '' };
+  const statuses = Object.fromEntries(models.map((m) => [m, mkStatus()]));
   if (cfg.provider !== 'gemini' && cfg.provider !== 'claude') return statuses;
   await runPool(models, 6, async (m) => {
     try { await probeModel(cfg, m, 'precheck', signal); }
     catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) return;
-      statuses[m] = { ok: false, tested: false, precheckFailed: true, error: err?.message || 'Model unavailable.' };
+      statuses[m] = mkStatus(false, false, true, err?.message || 'Model unavailable.');
     }
   }, signal);
   return statuses;
@@ -233,32 +225,24 @@ export function getTestTargets(cfg, models, statuses = {}, { force = false } = {
 }
 
 export async function testModels(cfg, models, prevStatuses = {}, { signal, onProgress, force = false } = {}) {
-  const statuses = {};
-  for (const m of models) statuses[m] = prevStatuses[m] ? { ...prevStatuses[m] } : { ok: true, tested: false, precheckFailed: false, error: '' };
+  const statuses = Object.fromEntries(models.map((m) => [m, prevStatuses[m] ? { ...prevStatuses[m] } : mkStatus()]));
   const { targets, singleOnly } = getTestTargets(cfg, models, statuses, { force });
 
   let done = 0;
   await runPool(targets, 4, async (m) => {
     try {
       await probeModel(cfg, m, 'test', signal);
-      statuses[m] = { ok: true, tested: true, precheckFailed: false, error: '' };
+      statuses[m] = mkStatus(true, true, false, '');
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) return;
-      statuses[m] = { ok: false, tested: true, precheckFailed: false, error: err?.message || 'Model test failed.' };
+      statuses[m] = mkStatus(false, true, false, err?.message || 'Model test failed.');
     } finally {
       done++;
       onProgress?.(done, targets.length);
     }
   }, signal);
 
-  const sorted = sortModelsByStatus(models, statuses);
-  return {
-    models: sorted,
-    statuses,
-    testedCount: done,
-    workingCount: targets.filter((m) => statuses[m]?.ok).length,
-    singleOnly,
-  };
+  return { models: sortModelsByStatus(models, statuses), statuses, testedCount: done, workingCount: targets.filter((m) => statuses[m]?.ok).length, singleOnly };
 }
 
 export async function fetchAvailableModels(cfg, { signal, precheck = true } = {}) {
@@ -383,8 +367,7 @@ async function callAnthropic(cfg, { system, prompt, useSearch = false, signal })
 
 async function callOpenAiCompat(cfg, { system, prompt, jsonMode = true, signal }) {
   const baseUrl = normalizeBaseUrl(cfg.baseUrl);
-  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` };
-  if (/openrouter\.ai/i.test(baseUrl)) headers['X-Title'] = 'Trip Planner';
+  const headers = openAiHeaders(cfg.apiKey, baseUrl);
   return withFallback(jsonMode ? [true, false] : [false], async (useJson) => {
     const body = { model: cfg.model, temperature: 0.3, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] };
     if (useJson) body.response_format = { type: 'json_object' };
@@ -459,10 +442,10 @@ ${extraRules}
     if (!placeIds.length) continue;
     const targetGroupId = reuseExisting && c.targetGroupId && groupById.has(String(c.targetGroupId)) ? String(c.targetGroupId) : null;
     const name = targetGroupId ? groupById.get(targetGroupId).name : (String(c.name || `Group ${clusters.length + 1}`).trim().slice(0, 60) || `Group ${clusters.length + 1}`);
-    clusters.push({ id: `cl-${i}-${Date.now().toString(36)}`, targetGroupId, name, reason: String(c.reason || '').trim().slice(0, 160), placeIds });
+    clusters.push({ id: `cl-${i}-${Date.now().toString(36)}`, targetGroupId, name, reason: String(c.reason || '').trim().slice(0, 400), placeIds });
   }
   if (!clusters.length) throw new Error('The AI did not return any valid groups.');
-  return { clusters, reasoning: String(parsed?.reasoning || '').trim().slice(0, 1200), thoughts: (res.thoughts || '').slice(0, 3000) };
+  return { clusters, reasoning: String(parsed?.reasoning || '').trim().slice(0, 4000), thoughts: (res.thoughts || '').slice(0, 4000) };
 }
 
 export async function suggestGroupOrder(cfg, { group, groupPlaces, userHint = '', constraints = {}, signal }) {
@@ -507,7 +490,7 @@ ${extraRules}
     const clean = String(t || '').trim().slice(0, 16);
     if (validIds.has(id) && clean) suggestedTimes[id] = clean;
   }
-  return { orderedIds, suggestedTimes, reason: String(parsed?.reason || '').trim().slice(0, 200), reasoning: String(parsed?.reasoning || '').trim().slice(0, 1200), thoughts: (res.thoughts || '').slice(0, 3000) };
+  return { orderedIds, suggestedTimes, reason: String(parsed?.reason || '').trim().slice(0, 400), reasoning: String(parsed?.reasoning || '').trim().slice(0, 4000), thoughts: (res.thoughts || '').slice(0, 4000) };
 }
 
 function matchChunk(name, chunks) {
@@ -587,7 +570,7 @@ Rules:
 - NEVER suggest any place already in existingPlaces (or obvious duplicates).
 ${catRule}
 ${coordRule}${diverseRule}${sparseRule}
-- notes: 1-2 crisp sentences explaining what it is, why it fits, and if tickets/booking apply.
+- notes: 1-3 crisp sentences explaining what it is, why it fits, and if tickets/booking apply (basic Markdown like **bold**, bullets, or [links](https://...) is supported).
 - mapsUrl: include a real Google Maps URL ONLY if grounded from Google Maps; otherwise "".
 - reasoning: 2-4 concise sentences explaining why these spots fit the prompt, local area trade-offs, and practical timing/booking caveats.`;
 
@@ -600,7 +583,7 @@ ${coordRule}${diverseRule}${sparseRule}
       ...(diverse ? { diverse: true } : {}),
       ...(sparse ? { sparse: true } : {}),
       userInstruction: interests.trim() || 'Suggest interesting local sights, activities, food, cafes, parks, or culture nearby.',
-      existingPlaces: existingPlaces.map((p) => ({ name: p.name, lat: +p.lat.toFixed(4), lng: +p.lng.toFixed(4) })),
+      existingPlaces: existingPlaces.map((p) => ({ name: p.name, lat: +(+p.lat).toFixed(4), lng: +(+p.lng).toFixed(4) })),
     }),
     jsonMode: !useMaps && !useSearch,
     mapsAnchor: useMaps ? { lat, lng } : null,
@@ -612,7 +595,7 @@ ${coordRule}${diverseRule}${sparseRule}
   try {
     const parsed = extractJson(res.text);
     rawPlaces = Array.isArray(parsed?.places) ? parsed.places : Array.isArray(parsed) ? parsed : [];
-    reasoning = String(parsed?.reasoning || '').trim().slice(0, 1200);
+    reasoning = String(parsed?.reasoning || '').trim().slice(0, 4000);
   } catch (err) {
     if (res.mapChunks.length) {
       rawPlaces = res.mapChunks.slice(0, targetCount).map((c) => ({ name: c.title, category: 'sight', notes: '', mapsUrl: c.uri }));
@@ -648,7 +631,7 @@ ${coordRule}${diverseRule}${sparseRule}
     if (!validCoords(pLat, pLng) || haversineKm(lat, lng, pLat, pLng) > maxAcceptKm) return;
     refined[idx] = {
       name, category: VALID_CATEGORIES.has(item?.category) ? item.category : 'sight',
-      lat: +pLat.toFixed(6), lng: +pLng.toFixed(6), notes: String(item?.notes || '').trim().slice(0, 260),
+      lat: +pLat.toFixed(6), lng: +pLng.toFixed(6), notes: String(item?.notes || '').trim().slice(0, 2000),
       sourceUrl, webUrl, grounded: Boolean(chunk?.uri), groundedWeb: Boolean(webUrl), osmMatched,
       distanceKm: +haversineKm(lat, lng, pLat, pLng).toFixed(2),
     };
@@ -668,5 +651,5 @@ ${coordRule}${diverseRule}${sparseRule}
       ? `No new places found within ${rKm} km (all were duplicates, outside the radius, or could not be located).`
       : 'No new places found (all were duplicates or could not be located).');
   }
-  return { candidates: resolved, grounded: res.groundedMaps || res.groundedWeb, reasoning, thoughts: (res.thoughts || '').slice(0, 3000) };
+  return { candidates: resolved, grounded: res.groundedMaps || res.groundedWeb, reasoning, thoughts: (res.thoughts || '').slice(0, 4000) };
 }

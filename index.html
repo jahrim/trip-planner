@@ -6,10 +6,10 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=42" />
+    <link rel="stylesheet" href="./styles.css?v=48" />
   </head>
   <body>
-    <div id="app" class="app-shell">
+    <div class="app-shell">
       <main class="workspace">
         <aside id="sidebar" class="sidebar collapsed">
           <div id="plan-view" class="panel-view">
@@ -63,11 +63,11 @@
                     <div class="field-row">
                       <div class="field">
                         <label for="ai-prompt-radius">Radius (km)</label>
-                        <input id="ai-prompt-radius" class="text-input" type="number" min="0" step="any" value="2" placeholder="Any" />
+                        <input id="ai-prompt-radius" class="text-input" type="number" inputmode="decimal" min="0" step="any" value="2" placeholder="Any" />
                       </div>
                       <div class="field">
                         <label for="ai-prompt-count">Suggestions</label>
-                        <input id="ai-prompt-count" class="text-input" type="number" min="1" step="1" value="5" placeholder="5" />
+                        <input id="ai-prompt-count" class="text-input" type="number" inputmode="numeric" min="1" step="1" value="5" placeholder="5" />
                       </div>
                     </div>
                     <p class="ai-prompt-hint">Click the map or drag the pin to move the center.</p>
@@ -85,7 +85,7 @@
                     <div class="field-row ai-opt-row-center">
                       <div class="field field-sm">
                         <label for="ai-cluster-count">Groups</label>
-                        <input id="ai-cluster-count" class="text-input" type="number" min="1" max="14" step="1" placeholder="Auto" />
+                        <input id="ai-cluster-count" class="text-input" type="number" inputmode="numeric" min="1" max="14" step="1" placeholder="Auto" />
                       </div>
                       <label id="ai-cluster-reuse-row" class="check-row ai-opt-check-pad">
                         <input id="ai-cluster-reuse" type="checkbox" checked />
@@ -245,20 +245,20 @@
           </div>
           <div class="field-row">
             <div class="field"><label for="place-group">Group</label><select id="place-group" class="text-input"></select></div>
-            <div class="field"><label for="place-category">Type</label><select id="place-category" class="text-input"></select></div>
+            <div class="field"><label for="place-category">Category</label><select id="place-category" class="text-input"></select></div>
             <div class="field field-sm"><label for="place-time">Time</label><input id="place-time" class="text-input" type="text" placeholder="09:30" /></div>
           </div>
           <div class="field-row">
-            <div class="field"><label for="place-lat">Lat *</label><input id="place-lat" class="text-input" type="number" step="any" min="-90" max="90" required /></div>
-            <div class="field"><label for="place-lng">Lng *</label><input id="place-lng" class="text-input" type="number" step="any" min="-180" max="180" required /></div>
+            <div class="field"><label for="place-lat">Latitude *</label><input id="place-lat" class="text-input" type="number" step="any" min="-90" max="90" required /></div>
+            <div class="field"><label for="place-lng">Longitude *</label><input id="place-lng" class="text-input" type="number" step="any" min="-180" max="180" required /></div>
           </div>
           <div class="field">
-            <label for="place-url">URL</label>
+            <label for="place-url">Google Maps</label>
             <input id="place-url" class="text-input" type="url" placeholder="https://www.google.com/maps/..." />
           </div>
           <div class="field">
             <label for="place-notes">Notes</label>
-            <textarea id="place-notes" class="text-input textarea" rows="3" placeholder="Hours, tickets, food…"></textarea>
+            <textarea id="place-notes" class="text-input textarea" rows="3" placeholder="Hours, tickets, tips… (supports Markdown)"></textarea>
           </div>
           <div class="modal-footer">
             <button type="button" id="btn-delete-place" class="danger-btn hidden">Delete</button>
@@ -447,7 +447,7 @@ service cloud.firestore {
                   <span>Use Google Maps</span>
                   <button id="ai-connected-maps-tip" type="button" class="info-tip" aria-label="About Use Google Maps">ⓘ</button>
                 </label>
-                <label id="ai-connected-search-row" class="check-row">
+                <label class="check-row">
                   <input id="ai-connected-search" type="checkbox" />
                   <span id="ai-connected-search-label">Use Google Search</span>
                   <button id="ai-connected-search-tip" type="button" class="info-tip" aria-label="About web search">ⓘ</button>
@@ -484,7 +484,7 @@ service cloud.firestore {
                   <span>Use Google Maps</span>
                   <button id="ai-maps-tip" type="button" class="info-tip" aria-label="About Use Google Maps">ⓘ</button>
                 </label>
-                <label id="ai-search-row" class="check-row">
+                <label class="check-row">
                   <input id="ai-search-grounding" type="checkbox" />
                   <span id="ai-search-label">Use Google Search</span>
                   <button id="ai-search-tip" type="button" class="info-tip" aria-label="About web search">ⓘ</button>
@@ -525,6 +525,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=42"></script>
+    <script type="module" src="./src/app.js?v=48"></script>
   </body>
 </html>

@@ -15,18 +15,17 @@ export function parseGoogleMapsInput(input) {
   const trimmed = (input || '').trim();
   if (!trimmed) return { ok: false, isShortLink: false, reason: 'Empty input.' };
 
+  const okPair = (a, b, name = '', sourceUrl = '') => {
+    const lat = parseFloat(a), lng = parseFloat(b);
+    return validCoords(lat, lng) ? { ok: true, lat, lng, name, sourceUrl } : null;
+  };
+
   const raw = trimmed.match(RAW_COORDS_RE);
-  if (raw) {
-    const [lat, lng] = [parseFloat(raw[1]), parseFloat(raw[2])];
-    return validCoords(lat, lng)
-      ? { ok: true, lat, lng, name: '', sourceUrl: '' }
-      : { ok: false, isShortLink: false, reason: 'Coordinates out of range.' };
-  }
+  if (raw) return okPair(raw[1], raw[2]) || { ok: false, isShortLink: false, reason: 'Coordinates out of range.' };
 
   if (SHORT_LINK_RE.test(trimmed)) {
     return {
-      ok: false,
-      isShortLink: true,
+      ok: false, isShortLink: true,
       reason: 'Short Google Maps links (maps.app.goo.gl) cannot be expanded directly in a browser due to CORS. Open the link once and copy the full URL, or search by place name.',
     };
   }
@@ -44,33 +43,23 @@ export function parseGoogleMapsInput(input) {
   }
 
   const dataPairs = [...full.matchAll(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/g)];
-  if (dataPairs.length) {
-    const last = dataPairs.at(-1);
-    const [lat, lng] = [parseFloat(last[1]), parseFloat(last[2])];
-    if (validCoords(lat, lng)) return { ok: true, lat, lng, name, sourceUrl: trimmed };
-  }
+  const fromData = dataPairs.length && okPair(dataPairs.at(-1)[1], dataPairs.at(-1)[2], name, trimmed);
+  if (fromData) return fromData;
 
   for (const param of ['q', 'query', 'll', 'center', 'destination']) {
     const val = url.searchParams.get(param);
     if (!val) continue;
     const cm = val.match(RAW_COORDS_RE);
-    if (cm) {
-      const [lat, lng] = [parseFloat(cm[1]), parseFloat(cm[2])];
-      if (validCoords(lat, lng)) return { ok: true, lat, lng, name, sourceUrl: trimmed };
-    } else if (!name && (param === 'q' || param === 'query')) {
-      name = decodeSegment(val);
-    }
+    const hit = cm && okPair(cm[1], cm[2], name, trimmed);
+    if (hit) return hit;
+    if (!cm && !name && (param === 'q' || param === 'query')) name = decodeSegment(val);
   }
 
   const atMatch = full.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
-  if (atMatch) {
-    const [lat, lng] = [parseFloat(atMatch[1]), parseFloat(atMatch[2])];
-    if (validCoords(lat, lng)) return { ok: true, lat, lng, name, sourceUrl: trimmed };
-  }
+  const fromAt = atMatch && okPair(atMatch[1], atMatch[2], name, trimmed);
+  if (fromAt) return fromAt;
 
-  if (name) {
-    return { ok: false, isShortLink: false, extractedQuery: name, reason: `Found "${name}" without coordinates. Searching OpenStreetMap…` };
-  }
+  if (name) return { ok: false, isShortLink: false, extractedQuery: name, reason: `Found "${name}" without coordinates. Searching OpenStreetMap…` };
   return { ok: false, isShortLink: false, reason: 'Could not find coordinates in that URL. Copy the full URL after the pin loads on Google Maps.' };
 }
 
