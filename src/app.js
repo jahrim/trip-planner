@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=68';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=68';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=68';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=68';
-import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=68';
+} from './gmaps.js?v=70';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=70';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=70';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=70';
+import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=70';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=68';
+} from './storage.js?v=70';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=68';
+} from './ai.js?v=70';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -224,9 +224,9 @@ function getVisiblePlaces() {
     const stats = new Map(list.map((p) => [p.id, getRatingStats(p)]));
     return list.sort((a, b) => {
       const sa = stats.get(a.id), sb = stats.get(b.id);
-      if ((sa.count > 0) !== (sb.count > 0)) return sa.count > 0 ? -1 : 1;
-      if (sa.count > 0 && sa.avg !== sb.avg) return (sa.avg - sb.avg) * dir;
-      if (sa.count !== sb.count) return sb.count - sa.count;
+      const va = sa.avg ?? 0, vb = sb.avg ?? 0;
+      if (va !== vb) return (va - vb) * dir;
+      if (sa.count !== sb.count) return (sa.count - sb.count) * dir;
       return byDefault(a, b);
     });
   }

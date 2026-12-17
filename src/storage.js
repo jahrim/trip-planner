@@ -1,7 +1,7 @@
-import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=68';
-import { normalizeCurrency } from './expenses.js?v=68';
-import { validCoords } from './gmaps.js?v=68';
-import { createTripCipher, cryptoError, isEncryptedDoc } from './crypto.js?v=68';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=70';
+import { normalizeCurrency } from './expenses.js?v=70';
+import { validCoords } from './gmaps.js?v=70';
+import { createTripCipher, cryptoError, isEncryptedDoc } from './crypto.js?v=70';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
