@@ -23,23 +23,34 @@ function formatInline(escaped) {
     const href = url.replace(/&amp;/g, '&');
     return stash(`<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">${formatEmphasis(label)}</a>`);
   });
-  s = s.replace(/\bhttps?:\/\/(?:[^\s()<>"']|\([^\s()<>"']*\))+/gi, (raw) => {
+  s = s.replace(/\bhttps?:\/\/(?:[^\s()<>"'|]|\([^\s()<>"'|]*\))+/gi, (raw) => {
     const clean = raw.replace(/[.,;:!?]+$/, '');
     const trailing = raw.slice(clean.length);
     const href = clean.replace(/&amp;/g, '&');
     return stash(`<a href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">${clean}</a>`) + trailing;
   });
+  s = s.replace(/\|\|((?:(?!\|\|)[^\n])*?\S(?:(?!\|\|)[^\n])*?)\|\|/g, (_, inner) =>
+    stash(`<span class="md-secret" role="button" tabindex="0" aria-pressed="false" title="Click to reveal">${formatEmphasis(inner)}</span>`)
+  );
   s = formatEmphasis(s);
-  for (let pass = 0; pass < 2 && s.includes('\u0000'); pass++) {
+  for (let pass = 0; pass < 3 && s.includes('\u0000'); pass++) {
     s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[+i] ?? '');
   }
   return s;
 }
 
+const expandMultilineSecrets = (s) =>
+  s.replace(/`[^`\n]+`|\|\|([\s\S]+?)\|\|/g, (m, inner) =>
+    inner && inner.includes('\n') ? inner.split('\n').map((l) => (l.trim() ? `||${l.trim()}||` : '')).join('\n') : m
+  );
+
+export const stripSecrets = (text, replacement = '') =>
+  String(text ?? '').replace(/\|\|[\s\S]*?\|\|/g, replacement).replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+
 export function renderMarkdown(text) {
   const clean = String(text ?? '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n').trim();
   if (!clean) return '';
-  const lines = escHtml(clean).split('\n');
+  const lines = expandMultilineSecrets(escHtml(clean)).split('\n');
   const out = [];
   let para = [], listTag = '', listItems = [], quoteLines = [];
 
@@ -88,7 +99,7 @@ export function renderMarkdown(text) {
 export function renderMarkdownInline(text) {
   const clean = String(text ?? '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n').trim();
   if (!clean) return '';
-  return escHtml(clean)
+  return expandMultilineSecrets(escHtml(clean))
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)

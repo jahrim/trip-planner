@@ -1,6 +1,7 @@
-import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=53';
-import { normalizeCurrency } from './expenses.js?v=53';
-import { validCoords } from './gmaps.js?v=53';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=62';
+import { normalizeCurrency } from './expenses.js?v=62';
+import { validCoords } from './gmaps.js?v=62';
+import { createTripCipher, cryptoError, isEncryptedDoc } from './crypto.js?v=62';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
@@ -9,6 +10,7 @@ const FIREBASE_CDN = 'https://www.gstatic.com/firebasejs/10.14.1';
 const CONFIG_KEYS = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId', 'databaseURL'];
 const VALID_CATEGORIES = new Set(CATEGORIES.map((c) => c.id));
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+let fbAppSeq = 0;
 
 const readStore = (key, fallback = null) => {
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback; }
@@ -145,7 +147,9 @@ function decodeSharePayload(encoded) {
 
 export function buildInviteUrl(connection) {
   const url = new URL(window.location.href);
-  url.hash = `connect=${encodeSharePayload({ provider: 'firebase', tripId: connection.tripId, config: connection.config })}`;
+  const payload = { provider: 'firebase', tripId: connection.tripId, config: connection.config };
+  if (connection.encryptionKey) payload.key = connection.encryptionKey;
+  url.hash = `connect=${encodeSharePayload(payload)}`;
   return url.toString();
 }
 
@@ -155,7 +159,13 @@ export function readInviteFromHash() {
   try {
     const p = decodeSharePayload(match[1]);
     if (p?.provider === 'firebase' && p.config && p.tripId) {
-      return { provider: 'firebase', tripId: normalizeTripId(p.tripId), config: validateFirebaseConfig(p.config) };
+      const encryptionKey = typeof p.key === 'string' ? p.key.trim() : '';
+      return {
+        provider: 'firebase',
+        tripId: normalizeTripId(p.tripId),
+        config: validateFirebaseConfig(p.config),
+        ...(encryptionKey ? { encryptionKey } : {}),
+      };
     }
   } catch {}
   return null;
@@ -229,15 +239,29 @@ export class LocalStorageAdapter {
 }
 
 export class FirebaseAdapter {
-  constructor(config, tripId) {
+  constructor(config, tripId, encryptionKey = '') {
     this.config = config;
     this.tripId = normalizeTripId(tripId);
-    this._unsub = this._app = this._db = this._docRef = this._runTransaction = this._deleteApp = null;
+    this._cipher = createTripCipher(encryptionKey);
+    this._unsub = this._app = this._db = this._docRef = this._runTransaction = this._deleteApp = this._wrapBytes = null;
     this._closed = false;
+    this._snapSeq = 0;
     this._writeQueue = Promise.resolve();
   }
 
-  async connect(onUpdate, onError) {
+  async _packDoc(trip) {
+    return this._cipher ? this._cipher.encrypt(trip, this._wrapBytes) : trip;
+  }
+
+  async _unpackDoc(data) {
+    if (isEncryptedDoc(data)) {
+      if (!this._cipher) throw cryptoError('ENC_REQUIRED', 'This trip is encrypted. Enter the encryption key.');
+      return normalizeTripData(await this._cipher.decrypt(data));
+    }
+    return normalizeTripData(data);
+  }
+
+  async connect(onUpdate, onError, { allowCreate = true } = {}) {
     let appMod, fsMod;
     try {
       [appMod, fsMod] = await Promise.all([
@@ -249,23 +273,55 @@ export class FirebaseAdapter {
     }
     if (this._closed) return null;
 
-    this._app = appMod.initializeApp(this.config, `trip-planner-${Date.now()}`);
+    this._app = appMod.initializeApp(this.config, `trip-planner-${Date.now()}-${++fbAppSeq}`);
     this._deleteApp = appMod.deleteApp;
     this._db = fsMod.getFirestore(this._app);
     this._docRef = fsMod.doc(this._db, 'trips', this.tripId);
     this._runTransaction = fsMod.runTransaction;
+    this._wrapBytes = (u8) => fsMod.Bytes.fromUint8Array(u8);
 
     try {
       const snap = await fsMod.getDoc(this._docRef);
       if (this._closed) return null;
-      const trip = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
-      if (!snap.exists()) await fsMod.setDoc(this._docRef, trip);
+      let trip;
+      if (!snap.exists()) {
+        if (!allowCreate) throw cryptoError('DOC_DELETED', 'This trip no longer exists.');
+        trip = createEmptyTrip();
+        await fsMod.setDoc(this._docRef, await this._packDoc(trip));
+      } else {
+        const raw = snap.data();
+        if (isEncryptedDoc(raw)) {
+          trip = await this._unpackDoc(raw);
+        } else if (this._cipher) {
+          if (!allowCreate) throw cryptoError('ENC_WRONG_KEY', 'This trip is not encrypted with this key.');
+          await this._runTransaction(this._db, async (tx) => {
+            const cur = await tx.get(this._docRef);
+            if (!cur.exists()) throw cryptoError('DOC_DELETED', 'This trip no longer exists.');
+            const curData = cur.data();
+            if (isEncryptedDoc(curData)) {
+              trip = await this._unpackDoc(curData);
+            } else {
+              trip = normalizeTripData(curData);
+              tx.set(this._docRef, await this._packDoc(trip));
+            }
+          });
+        } else {
+          trip = normalizeTripData(raw);
+        }
+      }
       if (this._closed) return null;
       onUpdate(trip);
 
       this._unsub = fsMod.onSnapshot(
         this._docRef,
-        (docSnap) => { if (!this._closed && docSnap.exists()) onUpdate(normalizeTripData(docSnap.data())); },
+        (docSnap) => {
+          if (this._closed) return;
+          if (!docSnap.exists()) { onError?.(cryptoError('DOC_DELETED', 'This trip no longer exists.')); return; }
+          const seq = ++this._snapSeq;
+          this._unpackDoc(docSnap.data())
+            .then((next) => { if (!this._closed && seq === this._snapSeq) onUpdate(next); })
+            .catch((err) => { if (!this._closed && seq === this._snapSeq) onError?.(err); });
+        },
         (err) => { console.error('Firestore live sync error:', err); onError?.(err); }
       );
       return trip;
@@ -281,10 +337,11 @@ export class FirebaseAdapter {
       let saved;
       await this._runTransaction(this._db, async (tx) => {
         const snap = await tx.get(this._docRef);
-        const draft = snap.exists() ? normalizeTripData(snap.data()) : createEmptyTrip();
+        if (!snap.exists()) throw cryptoError('DOC_DELETED', 'This trip no longer exists.');
+        const draft = await this._unpackDoc(snap.data());
         mutator(draft);
         saved = { ...draft, updatedAt: Date.now() };
-        tx.set(this._docRef, saved);
+        tx.set(this._docRef, await this._packDoc(saved));
       });
       return saved;
     };

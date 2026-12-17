@@ -1,5 +1,6 @@
-import { CATEGORIES } from './sampleData.js?v=53';
-import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=53';
+import { CATEGORIES } from './sampleData.js?v=62';
+import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=62';
+import { stripSecrets } from './markdown.js?v=62';
 
 export const DEFAULT_SCOUT_SITES = 'Klook, GetYourGuide, Viator, Airbnb Experiences, Atlas Obscura, Time Out, Michelin Guide, Tabelog';
 
@@ -69,7 +70,7 @@ const briefPlace = (p, withMeta = false) => ({
   lat: +(+p.lat).toFixed(5),
   lng: +(+p.lng).toFixed(5),
   category: p.category,
-  ...(withMeta ? { time: p.time || '', notes: p.notes ? p.notes.slice(0, 100) : '' } : {}),
+  ...(withMeta ? { time: p.time || '', notes: p.notes ? stripSecrets(p.notes, '<hidden>').slice(0, 100) : '' } : {}),
 });
 
 const tryParseObj = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : null; } catch { return null; } };

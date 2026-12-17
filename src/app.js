@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=53';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=53';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=53';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=53';
-import { renderMarkdown, renderMarkdownInline } from './markdown.js?v=53';
+} from './gmaps.js?v=62';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=62';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=62';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=62';
+import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=62';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=53';
+} from './storage.js?v=62';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=53';
+} from './ai.js?v=62';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -34,6 +34,7 @@ const uid = (p = 'p') => `${p}-${Date.now().toString(36)}-${Math.random().toStri
 const mapById = (arr) => new Map(arr.map((x) => [x.id, x]));
 const clearAiCandidates = () => { state.aiCandidates = []; state.aiLatestBatchId = null; };
 const setErr = (node, msg = '') => { node.textContent = msg; node.classList.toggle('hidden', !msg); };
+const isExpiredLinkErr = (err) => err?.code === 'ENC_REQUIRED' || err?.code === 'ENC_WRONG_KEY' || err?.code === 'DOC_DELETED';
 
 function randomToken(len = 8) {
   const alpha = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -80,13 +81,13 @@ const state = {
   draggedPlaceId: null,
 };
 
-let map = null, mapStyleReady = false, searchTimer = null, toastTimer = null, focusTimer = null, resizeTimer = null, radiusFitTimer = null;
-let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0, anchorGeocodeSeq = 0;
+let map = null, mapStyleReady = false, searchTimer = null, toastTimer = null, focusTimer = null, radiusFitTimer = null;
+let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0, anchorGeocodeSeq = 0, connectSeq = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
 let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null, aiTestAbort = null;
-let aiAnchorMarker = null, aiPromptPrevCollapsed = null;
-const markerById = new Map();
-const candidateMarkerById = new Map();
+let aiAnchorMarker = null, aiPromptPrevCollapsed = null, activePopup = null, pinSpriteCanvas = null, pinGlyphCanvas = null;
+let lastSyncedW = 0, lastSyncedH = 0, lastSyncedDpr = 0, mapResizeRaf = null;
+const pinById = new Map();
 const runtimeModelErrors = new Map();
 
 function showToast(msg, ms = 2800) {
@@ -129,6 +130,10 @@ async function commitTrip(mutator) {
   } catch (err) {
     if (state.adapter !== adapter) return false;
     pendingCommits = Math.max(0, pendingCommits - 1);
+    if (isExpiredLinkErr(err)) {
+      handleExpiredSession(adapter);
+      return false;
+    }
     if (pendingCommits === 0) {
       state.trip = latestRemoteTrip || prev;
       renderAll();
@@ -159,7 +164,7 @@ function resetTripViewState() {
   closeOtherPopups();
 }
 
-const placeHaystack = (p, gName) => normText([p.name, p.notes, getCategory(p.category).label, gName || 'inbox', p.addedBy].join(' '));
+const placeHaystack = (p, gName) => normText([p.name, stripSecrets(p.notes), getCategory(p.category).label, gName || 'inbox', p.addedBy].join(' '));
 
 function ensurePlaceVisible(place) {
   if (!place) return;
@@ -255,6 +260,37 @@ async function loadEnglishMapStyle() {
   return OSM_FALLBACK_STYLE;
 }
 
+function syncMapSize({ force = false } = {}) {
+  if (!map || !el.mapCanvas) return;
+  const w = el.mapCanvas.clientWidth, h = el.mapCanvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (!w || !h) return;
+  if (!force && w === lastSyncedW && h === lastSyncedH && dpr === lastSyncedDpr) return;
+  lastSyncedW = w;
+  lastSyncedH = h;
+  lastSyncedDpr = dpr;
+  map.resize();
+}
+
+function scheduleMapSizeSync() {
+  if (mapResizeRaf !== null) return;
+  mapResizeRaf = requestAnimationFrame(() => {
+    mapResizeRaf = null;
+    syncMapSize();
+  });
+}
+
+function resetMapPadding() {
+  if (!map) return;
+  const p = map.getPadding();
+  if (!p.top && !p.bottom && !p.left && !p.right) return;
+  const c = map.getCanvas();
+  if (!c?.clientWidth || !c?.clientHeight) return;
+  const center = map.unproject([c.clientWidth / 2, c.clientHeight / 2]);
+  map.jumpTo({ center, padding: { top: 0, right: 0, bottom: 0, left: 0 } });
+}
+
+const hasPinAtPoint = (pt) => Boolean(map && mapStyleReady && map.getLayer('trip-pins-layer') && map.queryRenderedFeatures(pt, { layers: ['trip-pins-layer'] }).length);
+
 async function initMap() {
   if (typeof maplibregl === 'undefined') {
     el.mapCanvas.innerHTML = '<div class="empty-state"><strong>Map library could not load</strong>Check your internet connection.</div>';
@@ -272,11 +308,39 @@ async function initMap() {
     attributionControl: { compact: true },
   });
   map.touchZoomRotate.disableRotation();
-  map.on('style.load', () => { mapStyleReady = true; renderAiPreviewRoutes(); renderAiExploreOverlay(); });
+  lastSyncedW = el.mapCanvas.clientWidth;
+  lastSyncedH = el.mapCanvas.clientHeight;
+  lastSyncedDpr = window.devicePixelRatio || 1;
+  if (typeof ResizeObserver === 'function') new ResizeObserver(scheduleMapSizeSync).observe(el.mapCanvas);
+  scheduleMapSizeSync();
+
+  map.on('style.load', () => { mapStyleReady = true; renderMap(); renderAiPreviewRoutes(); renderAiExploreOverlay(); });
+  map.on('moveend', () => { if (!map.isMoving()) resetMapPadding(); });
+
+  map.on('mouseenter', 'trip-pins-layer', () => {
+    if (!state.dropPinMode && !state.aiExploreMode) map.getCanvas().style.cursor = 'pointer';
+  });
+  map.on('mouseleave', 'trip-pins-layer', () => {
+    map.getCanvas().style.cursor = '';
+  });
+  map.on('click', 'trip-pins-layer', (e) => {
+    if (e.originalEvent?.target?.closest('.maplibregl-popup, .maplibregl-ctrl, .ai-anchor-pin')) return;
+    const id = e.features?.[0]?.properties?.id;
+    const entry = id && pinById.get(id);
+    if (!entry) return;
+    clearTimeout(focusTimer);
+    if (state.openPopupPlaceId === id && activePopup) {
+      closeOtherPopups();
+      return;
+    }
+    entry.onClick?.();
+    openPinPopup(id);
+  });
 
   map.on('click', (e) => {
     clearTimeout(focusTimer);
-    if (e.originalEvent?.target?.closest('.custom-pin-wrap, .ai-anchor-pin, .maplibregl-popup, .maplibregl-ctrl')) return;
+    if (e.originalEvent?.target?.closest('.ai-anchor-pin, .maplibregl-popup, .maplibregl-ctrl') || hasPinAtPoint(e.point)) return;
+    closeOtherPopups();
     if (state.aiExploreMode) {
       setAiExploreMode(false);
       openNearbyPrompt({ lat: e.lngLat.lat, lng: e.lngLat.lng });
@@ -291,7 +355,7 @@ async function initMap() {
     openAddAtCoords(e.lngLat.lat, e.lngLat.lng);
   });
   map.on('contextmenu', (e) => {
-    if (document.body.classList.contains('resizing-sidebar') || e.originalEvent?.target?.closest('.custom-pin-wrap, .ai-anchor-pin, .maplibregl-popup, .maplibregl-ctrl')) return;
+    if (document.body.classList.contains('resizing-sidebar') || e.originalEvent?.target?.closest('.ai-anchor-pin, .maplibregl-popup, .maplibregl-ctrl') || hasPinAtPoint(e.point)) return;
     openAddAtCoords(e.lngLat.lat, e.lngLat.lng);
   });
 }
@@ -379,10 +443,8 @@ function setSidebarCollapsed(collapsed, { immediate = false } = {}) {
   el.drawerHandleIcon.textContent = collapsed ? '›' : '‹';
   el.btnDrawerHandle.title = `${collapsed ? 'Show' : 'Hide'} planner (B) · Drag to resize`;
   el.btnDrawerHandle.setAttribute('aria-label', collapsed ? 'Show planner' : 'Hide planner');
-  if (map && !immediate) {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => map.resize(), 260);
-  }
+  if (collapsed && isMobile()) resetMapPadding();
+  if (map && !immediate) scheduleMapSizeSync();
 }
 
 function getRatingStats(place) {
@@ -398,26 +460,172 @@ function getRatingStats(place) {
   return { count, avg, formatted, myScore, tooltip };
 }
 
+const PIN_SPRITE_SIZE = 56;
+const PIN_SPRITE_SCALE = 2;
+const PIN_TIP_PAD_BOTTOM = 8;
+
+function traceTeardrop(ctx, cx, cy, r) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, (3 * Math.PI) / 4, Math.PI / 4, false);
+  ctx.lineTo(cx, cy + r * Math.SQRT2);
+  ctx.closePath();
+}
+
+function tracePill(ctx, x, y, w, h) {
+  const rad = h / 2;
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function drawCenteredGlyph(ctx, text, cx, cy, font, color = '#ffffff') {
+  const str = String(text ?? '');
+  if (!str) return;
+  const size = 64;
+  if (!pinGlyphCanvas) {
+    pinGlyphCanvas = document.createElement('canvas');
+    pinGlyphCanvas.width = size;
+    pinGlyphCanvas.height = size;
+  }
+  const gctx = pinGlyphCanvas.getContext('2d', { willReadFrequently: true });
+  gctx.clearRect(0, 0, size, size);
+  gctx.save();
+  gctx.scale(PIN_SPRITE_SCALE, PIN_SPRITE_SCALE);
+  gctx.font = font;
+  gctx.textAlign = 'center';
+  gctx.textBaseline = 'middle';
+  gctx.fillStyle = color;
+  gctx.fillText(str, size / (2 * PIN_SPRITE_SCALE), size / (2 * PIN_SPRITE_SCALE));
+  gctx.restore();
+
+  const data = gctx.getImageData(0, 0, size, size).data;
+  let minX = size, minY = size, maxX = -1, maxY = -1;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (data[(y * size + x) * 4 + 3] > 16) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < 0) return;
+  const gw = maxX - minX + 1, gh = maxY - minY + 1;
+  const dx = Math.round(cx * PIN_SPRITE_SCALE - gw / 2) / PIN_SPRITE_SCALE;
+  const dy = Math.round(cy * PIN_SPRITE_SCALE - gh / 2) / PIN_SPRITE_SCALE;
+  ctx.drawImage(pinGlyphCanvas, minX, minY, gw, gh, dx, dy, gw / PIN_SPRITE_SCALE, gh / PIN_SPRITE_SCALE);
+}
+
+function ensurePinImage({ color, icon, badge = '', variant = 'normal', dashed = false, badgeBg = '#0f172a', badgeBorder = '#ffffff' }) {
+  const key = `pin:${color}|${icon}|${badge}|${variant}|${dashed ? 1 : 0}|${badgeBg}`;
+  if (!map || map.hasImage(key)) return key;
+  const px = PIN_SPRITE_SIZE * PIN_SPRITE_SCALE;
+  if (!pinSpriteCanvas) {
+    pinSpriteCanvas = document.createElement('canvas');
+    pinSpriteCanvas.width = px;
+    pinSpriteCanvas.height = px;
+  }
+  const ctx = pinSpriteCanvas.getContext('2d', { willReadFrequently: true });
+  ctx.clearRect(0, 0, px, px);
+  ctx.save();
+  ctx.scale(PIN_SPRITE_SCALE, PIN_SPRITE_SCALE);
+
+  const cx = PIN_SPRITE_SIZE / 2;
+  const tipY = PIN_SPRITE_SIZE - PIN_TIP_PAD_BOTTOM;
+  const r = 14.75;
+  const cy = tipY - (r + 1.25) * Math.SQRT2;
+
+  ctx.save();
+  ctx.shadowColor = variant === 'today' ? 'rgba(245, 158, 11, 0.45)'
+    : variant === 'home' ? 'rgba(15, 23, 42, 0.45)'
+    : variant === 'cand' ? 'rgba(79, 70, 229, 0.45)'
+    : variant === 'cand-old' ? 'rgba(15, 23, 42, 0.2)'
+    : 'rgba(15, 23, 42, 0.34)';
+  ctx.shadowBlur = variant === 'cand-old' ? 5 : 7;
+  ctx.shadowOffsetY = variant === 'cand-old' ? 2 : 3;
+  traceTeardrop(ctx, cx, cy, r);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.restore();
+
+  if (variant === 'home' || variant === 'today') {
+    traceTeardrop(ctx, cx, cy, r - 2.25);
+    ctx.strokeStyle = variant === 'home' ? '#ffffff' : '#fffbeb';
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'miter';
+    ctx.stroke();
+  }
+
+  traceTeardrop(ctx, cx, cy, r);
+  ctx.strokeStyle = variant === 'home' ? '#0f172a' : variant === 'today' ? '#f59e0b' : '#ffffff';
+  ctx.lineWidth = 2.5;
+  ctx.lineJoin = 'miter';
+  if (dashed) ctx.setLineDash([4.5, 3]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  drawCenteredGlyph(ctx, icon, cx, cy, '14px -apple-system, BlinkMacSystemFont, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif', '#ffffff');
+
+  if (badge !== '' && badge != null) {
+    const label = String(badge);
+    const badgeFont = '800 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif';
+    ctx.font = badgeFont;
+    const bh = 17;
+    const bw = Math.max(17, Math.ceil(ctx.measureText(label).width) + 9);
+    const bx = Math.min(PIN_SPRITE_SIZE - bw - 1.5, cx + 14 - bw / 2);
+    const by = Math.max(1.5, cy - 14 - bh / 2);
+    ctx.save();
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.35)';
+    ctx.shadowBlur = 3;
+    ctx.shadowOffsetY = 1;
+    tracePill(ctx, bx, by, bw, bh);
+    ctx.fillStyle = badgeBg;
+    ctx.fill();
+    ctx.restore();
+    tracePill(ctx, bx, by, bw, bh);
+    ctx.strokeStyle = badgeBorder;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    drawCenteredGlyph(ctx, label, bx + bw / 2, by + bh / 2, badgeFont, '#ffffff');
+  }
+
+  ctx.restore();
+  map.addImage(key, ctx.getImageData(0, 0, px, px), { pixelRatio: PIN_SPRITE_SCALE });
+  return key;
+}
+
 function closeOtherPopups(keepId = null) {
-  for (const store of [markerById, candidateMarkerById]) {
-    for (const [id, entry] of store) if (id !== keepId && entry.popup.isOpen()) entry.popup.remove();
+  if (activePopup && (!keepId || state.openPopupPlaceId !== keepId)) {
+    const p = activePopup;
+    activePopup = null;
+    state.openPopupPlaceId = null;
+    p.remove();
   }
 }
 
-function addMapPin(store, id, lngLat, { cls, color, icon, badge, zIndex, popupHtml, onClick }) {
-  const pinEl = document.createElement('div');
-  pinEl.className = cls;
-  pinEl.innerHTML = `<div class="custom-pin" style="background:${esc(color)}"><span class="custom-pin-inner">${esc(icon)}</span></div>${badge ? `<span class="custom-pin-num">${esc(badge)}</span>` : ''}`;
+function openPinPopup(id) {
+  const entry = id && pinById.get(id);
+  if (!entry || !map) return;
+  if (activePopup && state.openPopupPlaceId === id) {
+    activePopup.setLngLat(entry.lngLat).setHTML(entry.popupHtml);
+    return;
+  }
+  closeOtherPopups();
   const popup = new maplibregl.Popup({
     offset: { bottom: [0, -40], 'bottom-left': [0, -40], 'bottom-right': [0, -40], top: [0, 6], 'top-left': [0, 6], 'top-right': [0, 6], left: [20, -22], right: [-20, -22] },
-    maxWidth: '270px', focusAfterOpen: false,
-  }).setHTML(popupHtml);
-  popup.on('open', () => { state.openPopupPlaceId = id; });
-  popup.on('close', () => { if (state.openPopupPlaceId === id) state.openPopupPlaceId = null; });
-  const marker = new maplibregl.Marker({ element: pinEl, anchor: 'bottom' }).setLngLat(lngLat).setPopup(popup).addTo(map);
-  if (zIndex) marker.getElement().style.zIndex = zIndex;
-  pinEl.addEventListener('click', onClick);
-  store.set(id, { marker, popup });
+    maxWidth: '270px', focusAfterOpen: false, closeOnClick: false,
+  }).setLngLat(entry.lngLat).setHTML(entry.popupHtml).addTo(map);
+  activePopup = popup;
+  state.openPopupPlaceId = id;
+  popup.on('close', () => {
+    if (activePopup === popup) activePopup = null;
+    if (state.openPopupPlaceId === id) state.openPopupPlaceId = null;
+  });
 }
 
 function setGeoJsonSource(id, features, addLayers) {
@@ -448,11 +656,12 @@ function renderAiPreviewRoutes() {
     const group = state.trip.groups.find((g) => g.id === state.aiOrderReview.groupId);
     if (group) pushLine(state.aiOrderReview.orderedIds.map((id) => placeById.get(id)).filter(Boolean), group.color, 0.9);
   }
+  const beforePins = map.getLayer('trip-pins-layer') ? 'trip-pins-layer' : undefined;
   setGeoJsonSource('ai-preview-routes', features, () => map.addLayer({
     id: 'ai-preview-routes-line', type: 'line', source: 'ai-preview-routes',
     layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: { 'line-color': ['get', 'color'], 'line-opacity': ['get', 'opacity'], 'line-width': 3.5, 'line-dasharray': [2, 2] },
-  }));
+  }, beforePins));
 }
 
 function parsePromptRadius() {
@@ -477,13 +686,14 @@ function updateExploreCircleLayer(ctx, radiusKm) {
   const features = ctx?.mode === 'nearby' && Number.isFinite(radiusKm) && radiusKm > 0
     ? [buildCirclePolygon(ctx.lat, ctx.lng, radiusKm)]
     : [];
+  const beforePins = map && mapStyleReady && map.getLayer('trip-pins-layer') ? 'trip-pins-layer' : undefined;
   setGeoJsonSource('ai-explore-radius', features, () => {
-    map.addLayer({ id: 'ai-explore-radius-fill', type: 'fill', source: 'ai-explore-radius', paint: { 'fill-color': '#4f46e5', 'fill-opacity': 0.1 } });
+    map.addLayer({ id: 'ai-explore-radius-fill', type: 'fill', source: 'ai-explore-radius', paint: { 'fill-color': '#4f46e5', 'fill-opacity': 0.1 } }, beforePins);
     map.addLayer({
       id: 'ai-explore-radius-line', type: 'line', source: 'ai-explore-radius',
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: { 'line-color': '#4f46e5', 'line-opacity': 0.75, 'line-width': 2, 'line-dasharray': [3, 2] },
-    });
+    }, beforePins);
   });
 }
 
@@ -568,10 +778,8 @@ function renderAiExploreOverlay() {
 function renderMap() {
   if (!map) return;
   const reopenId = state.openPopupPlaceId;
-  for (const store of [markerById, candidateMarkerById]) {
-    for (const { marker } of store.values()) marker.remove();
-    store.clear();
-  }
+  pinById.clear();
+  const pinFeatures = [];
 
   const clusterPreview = new Map(), focusedGroups = new Set();
   for (const c of state.aiClusterReview || []) {
@@ -609,9 +817,9 @@ function renderMap() {
       place.addedBy || '',
     ].filter(Boolean);
 
-    addMapPin(markerById, place.id, [place.lng, place.lat], {
-      cls: `custom-pin-wrap ${isHome ? 'is-home' : ''} ${isToday ? 'is-today' : ''} ${preview || orderNum ? 'is-cluster-preview' : ''} ${isDimmed ? 'is-dimmed' : ''}`,
-      color, icon, badge: stopNum, zIndex: isHome ? '16' : isToday || preview ? '10' : '',
+    const lngLat = [place.lng, place.lat];
+    pinById.set(place.id, {
+      lngLat,
       popupHtml: `
         <div class="popup-box" data-place-id="${esc(place.id)}">
           <div class="popup-title">${icon} ${esc(place.name)}</div>
@@ -630,10 +838,8 @@ function renderMap() {
           </div>
         </div>`,
       onClick: () => {
-        clearTimeout(focusTimer);
         state.selectedPlaceId = place.id;
         highlightSelectedCard();
-        closeOtherPopups(place.id);
         if (preview && state.aiFocusedClusterId !== preview.clusterId) {
           state.aiFocusedClusterId = preview.clusterId;
           renderAiReview();
@@ -641,6 +847,21 @@ function renderMap() {
         }
       },
     });
+
+    if (mapStyleReady) {
+      const img = ensurePinImage({
+        color, icon, badge: stopNum ?? '',
+        variant: isHome ? 'home' : isToday ? 'today' : 'normal',
+        dashed: Boolean(preview || orderNum),
+        badgeBg: isToday ? '#d97706' : '#0f172a',
+        badgeBorder: isToday ? '#fffbeb' : '#ffffff',
+      });
+      pinFeatures.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: lngLat },
+        properties: { id: place.id, img, z: isHome ? 16 : isToday || preview || orderNum ? 10 : 1, opacity: isDimmed ? 0.32 : 1 },
+      });
+    }
   }
 
   const hasOlderBatches = Boolean(state.aiLatestBatchId && state.aiCandidates.some((c) => c.batchId && c.batchId !== state.aiLatestBatchId));
@@ -653,12 +874,9 @@ function renderMap() {
     const unverifiedHint = cand.osmMatched
       ? ''
       : `<div class="popup-warn" title="${cand.grounded ? 'Place matched Google Maps, but pin coordinates were estimated by the model (not found in OpenStreetMap).' : 'Not matched in OpenStreetMap or Google Maps — coordinates and details were estimated by the model.'}">⚠ ${cand.grounded ? 'Approx. pin — check Maps' : 'Approx. location — verify on Maps'}</div>`;
-    addMapPin(candidateMarkerById, cand.id, [cand.lng, cand.lat], {
-      cls: `custom-pin-wrap is-candidate${isOlder ? ' is-older' : ''}`,
-      color: isOlder ? '#818cf8' : '#4f46e5',
-      icon: cat.icon,
-      badge: '✨',
-      zIndex: isOlder ? '14' : '15',
+    const lngLat = [cand.lng, cand.lat];
+    pinById.set(cand.id, {
+      lngLat,
       popupHtml: `
         <div class="popup-box" data-candidate-id="${esc(cand.id)}">
           <div class="popup-title">${cat.icon} ${esc(cand.name)}</div>
@@ -673,18 +891,47 @@ function renderMap() {
             <button class="mini-btn decline-btn cand-decline-btn" type="button">✕ Decline</button>
           </div>
         </div>`,
-      onClick: () => { clearTimeout(focusTimer); closeOtherPopups(cand.id); },
+      onClick: null,
     });
+
+    if (mapStyleReady) {
+      const img = ensurePinImage({
+        color: isOlder ? '#818cf8' : '#4f46e5',
+        icon: cat.icon, badge: '✨',
+        variant: isOlder ? 'cand-old' : 'cand',
+        dashed: true,
+        badgeBg: isOlder ? '#64748b' : '#4f46e5',
+      });
+      pinFeatures.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: lngLat },
+        properties: { id: cand.id, img, z: isOlder ? 14 : 15, opacity: isOlder ? 0.62 : 1 },
+      });
+    }
   }
+
+  setGeoJsonSource('trip-pins', pinFeatures, () => map.addLayer({
+    id: 'trip-pins-layer',
+    type: 'symbol',
+    source: 'trip-pins',
+    layout: {
+      'icon-image': ['get', 'img'],
+      'icon-anchor': 'bottom',
+      'icon-offset': [0, PIN_TIP_PAD_BOTTOM],
+      'icon-allow-overlap': true,
+      'icon-ignore-placement': true,
+      'symbol-sort-key': ['get', 'z'],
+    },
+    paint: {
+      'icon-opacity': ['get', 'opacity'],
+    },
+  }));
 
   updateCandidatesBanner();
   renderAiPreviewRoutes();
   renderAiExploreOverlay();
-  const entry = reopenId && (markerById.get(reopenId) || candidateMarkerById.get(reopenId));
-  if (entry) {
-    state.openPopupPlaceId = reopenId;
-    if (!entry.popup.isOpen()) entry.marker.togglePopup();
-  }
+  if (reopenId && pinById.has(reopenId)) openPinPopup(reopenId);
+  else closeOtherPopups();
 }
 
 function getMapPadding() {
@@ -721,11 +968,7 @@ function focusPlaceOnMap(placeId) {
   highlightSelectedCard();
   map.flyTo({ center: [place.lng, place.lat], zoom: Math.max(map.getZoom(), 14), duration: 500, padding: getMapPadding() });
   clearTimeout(focusTimer);
-  focusTimer = setTimeout(() => {
-    closeOtherPopups(placeId);
-    const entry = markerById.get(placeId);
-    if (entry && !entry.popup.isOpen()) entry.marker.togglePopup();
-  }, 260);
+  focusTimer = setTimeout(() => openPinPopup(placeId), 260);
 }
 
 // ---------- UI Rendering ----------
@@ -1070,11 +1313,19 @@ function renderAll() {
 // ---------- Mutations & Modals ----------
 
 function toggleHomePlace(placeId) {
+  if (!state.adapter) { showToast('Still connecting — try again in a moment'); return null; }
   const cur = state.trip.places.find((p) => p.id === placeId);
-  if (!cur) return;
+  if (!cur) return null;
   const next = !cur.isHome;
   commitTrip((t) => { for (const p of t.places) p.isHome = p.id === placeId ? next : false; });
   showToast(next ? `Set "${cur.name}" as current home` : 'Cleared current home');
+  return next;
+}
+
+function syncHomeToggleBtn(isHome) {
+  el.btnToggleHome.textContent = isHome ? '🏠 Unset home' : '🏠 Set home';
+  el.btnToggleHome.classList.toggle('home-active', isHome);
+  el.btnToggleHome.title = isHome ? 'Remove current home status' : 'Always display this place on the map as current home';
 }
 
 function setRating(placeId, score) {
@@ -1194,12 +1445,7 @@ function openPlaceModal(p = {}) {
   el.placeCategory.value = p.category || 'sight';
   el.btnDeletePlace.classList.toggle('hidden', !isEdit);
   el.btnToggleHome.classList.toggle('hidden', !isEdit);
-  if (isEdit) {
-    const isHome = Boolean(p.isHome);
-    el.btnToggleHome.textContent = isHome ? '🏠 Unset home' : '🏠 Set home';
-    el.btnToggleHome.classList.toggle('home-active', isHome);
-    el.btnToggleHome.title = isHome ? 'Remove current home status' : 'Always display this place on the map as current home';
-  }
+  if (isEdit) syncHomeToggleBtn(Boolean(p.isHome));
   el.placeModal.classList.remove('hidden');
   el.placeName.focus();
 }
@@ -1298,8 +1544,9 @@ function openDbModal() {
   el.dbConnectedView.classList.toggle('hidden', !fb);
   el.dbConnectView.classList.toggle('hidden', fb);
   if (fb) {
-    const { tripId, config } = state.connection;
-    el.connectedMeta.textContent = config?.projectId ? `(${tripId} · ${config.projectId})` : `(${tripId})`;
+    const { tripId, config, encryptionKey } = state.connection;
+    const meta = [tripId, config?.projectId, encryptionKey ? '🔒 Encrypted' : ''].filter(Boolean).join(' · ');
+    el.connectedMeta.textContent = `(${meta})`;
     el.clearDbTarget.textContent = tripId;
     el.clearDbInput.value = '';
     el.clearDbInput.placeholder = tripId;
@@ -1309,10 +1556,20 @@ function openDbModal() {
   el.dbModal.classList.remove('hidden');
 }
 
+function handleExpiredSession(adapter) {
+  if (state.adapter !== adapter) return;
+  connectLocal().then(() => showToast('This link is expired.', 4200));
+}
+
 async function connectLocal() {
-  if (state.adapter) { try { await state.adapter.disconnect(); } catch {} }
+  const seq = ++connectSeq;
+  const prev = state.adapter;
+  state.adapter = null;
+  if (prev) { try { await prev.disconnect(); } catch {} }
+  if (seq !== connectSeq) return;
   pendingCommits = 0;
   latestRemoteTrip = null;
+  closeModal(el.dbModal);
   resetTripViewState();
   state.connection = null;
   state.userName = getSavedUserName('local');
@@ -1324,12 +1581,13 @@ async function connectLocal() {
     latestRemoteTrip = trip;
     if (pendingCommits === 0) { state.trip = trip; renderAll(); }
   });
-  fitMapToVisible();
+  if (state.adapter === next) fitMapToVisible();
 }
 
-async function connectFirebase(config, tripId) {
+async function connectFirebase(config, tripId, encryptionKey = '', { allowCreate = true } = {}) {
   const cleanId = normalizeTripId(tripId);
-  const next = new FirebaseAdapter(config, cleanId);
+  const cleanKey = String(encryptionKey || '').trim();
+  const next = new FirebaseAdapter(config, cleanId, cleanKey);
   let initialTrip = null;
   await next.connect(
     (trip) => {
@@ -1339,14 +1597,20 @@ async function connectFirebase(config, tripId) {
     },
     (err) => {
       if (state.adapter !== next) return;
+      if (isExpiredLinkErr(err)) return handleExpiredSession(next);
       showToast(`Live sync error: ${err?.message || 'connection lost'}`, 4500);
-    }
+    },
+    { allowCreate }
   );
-  if (state.adapter) { try { await state.adapter.disconnect(); } catch {} }
+  const seq = ++connectSeq;
+  const prev = state.adapter;
+  state.adapter = null;
+  if (prev) { try { await prev.disconnect(); } catch {} }
+  if (seq !== connectSeq) { try { await next.disconnect(); } catch {} return; }
   pendingCommits = 0;
   resetTripViewState();
   state.adapter = next;
-  state.connection = { provider: 'firebase', tripId: cleanId, config };
+  state.connection = { provider: 'firebase', tripId: cleanId, config, ...(cleanKey ? { encryptionKey: cleanKey } : {}) };
   const key = getTripUserKey(state.connection);
   state.userName = getSavedUserName(key);
   saveConnection(state.connection);
@@ -1712,7 +1976,7 @@ function attachPanelResizeDrag(handleEl, onClick) {
     const rect = el.sidebar.getBoundingClientRect();
     const wsH = el.workspace?.clientHeight || window.innerHeight;
     const startSize = wasCollapsed ? (mobile ? Math.max(0, wsH - startY) : 0) : (mobile ? rect.height : rect.width);
-    let dragging = false, moved = false, ended = false, rafId = null;
+    let dragging = false, moved = false, ended = false;
     try { handleEl.setPointerCapture(pid); } catch {}
 
     const onMove = (ev) => {
@@ -1730,7 +1994,7 @@ function attachPanelResizeDrag(handleEl, onClick) {
       if (mobile) applySheetHeight(startSize + delta);
       else {
         applySidebarWidth(startSize + delta);
-        if (map && rafId === null) rafId = requestAnimationFrame(() => { rafId = null; map.resize(); });
+        scheduleMapSizeSync();
       }
     };
 
@@ -1744,14 +2008,13 @@ function attachPanelResizeDrag(handleEl, onClick) {
       window.removeEventListener('pointercancel', finish);
       handleEl.removeEventListener('lostpointercapture', finish);
       try { if (handleEl.hasPointerCapture?.(pid)) handleEl.releasePointerCapture(pid); } catch {}
-      if (rafId !== null) cancelAnimationFrame(rafId);
 
       if (dragging) {
         document.body.classList.remove('resizing-sidebar');
         handleEl.classList.remove('dragging');
         savePanelSizes();
-        if (map && !mobile) map.resize();
-        else if (mobile && aiPromptContext?.mode === 'nearby') scheduleExploreRadiusFit(0);
+        if (!mobile) syncMapSize();
+        else if (aiPromptContext?.mode === 'nearby') scheduleExploreRadiusFit(0);
         return;
       }
       if (ev.type === 'pointerup' && !moved) onClick();
@@ -1779,20 +2042,19 @@ function wireEvents() {
   const on = (t, ev, fn, opts) => t.addEventListener(ev, fn, opts);
   attachPanelResizeDrag(el.btnDrawerHandle, () => setSidebarCollapsed(!state.sidebarCollapsed));
 
-  let lastMapW = el.mapStage?.clientWidth || 0, lastMapH = el.mapStage?.clientHeight || 0;
   const onViewportResize = () => {
     if (Number.isFinite(state.sidebarWidth)) applySidebarWidth(state.sidebarWidth, { persist: false });
     if (Number.isFinite(state.sheetHeight)) applySheetHeight(state.sheetHeight, { persist: false });
     capMobileAiSheet();
-    const w = el.mapStage?.clientWidth || 0, h = el.mapStage?.clientHeight || 0;
-    if (w !== lastMapW || h !== lastMapH) {
-      lastMapW = w; lastMapH = h;
-      map?.resize();
-    }
+    syncMapSize();
+    if (!isMobile()) resetMapPadding();
     if (aiPromptContext?.mode === 'nearby') scheduleExploreRadiusFit(200);
   };
   on(window, 'resize', onViewportResize);
   window.visualViewport && on(window.visualViewport, 'resize', onViewportResize);
+  on(el.sidebar, 'transitionend', (e) => {
+    if (e.target === el.sidebar && (e.propertyName === 'margin-left' || e.propertyName === 'transform')) syncMapSize();
+  });
 
   // Swipe gestures on sidebar & collapsed map edge
   let tx = null, ty = null, tScroll = null, tStartScrollTop = 0;
@@ -1868,7 +2130,7 @@ function wireEvents() {
   });
 
   on(el.placesList, 'click', (e) => {
-    if (e.target.closest('button, a')) return;
+    if (e.target.closest('button, a, .md-secret')) return;
     const card = e.target.closest('.place-card');
     if (!card) return;
     if (isMobile()) setSidebarCollapsed(true);
@@ -2088,10 +2350,28 @@ function wireEvents() {
     }
   });
 
-  // AI Connect & Prompt modals
-  on(el.aiModal, 'click', (e) => {
+  // Info tips, secret spoilers & AI Connect / Prompt modals
+  const toggleSecret = (node) => {
+    const shown = node.classList.toggle('revealed');
+    node.setAttribute('aria-pressed', String(shown));
+    node.title = shown ? 'Click to hide' : 'Click to reveal';
+  };
+  on(document, 'click', (e) => {
     const tip = e.target.closest('.info-tip');
-    if (tip) { e.preventDefault(); e.stopPropagation(); showToast(tip.title, 4800); }
+    if (tip?.title) { e.preventDefault(); e.stopPropagation(); showToast(tip.title, 4800); return; }
+    const secret = e.target.closest('.md-secret');
+    if (secret) {
+      if (secret.classList.contains('revealed') && (e.target.closest('a') || window.getSelection()?.toString())) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleSecret(secret);
+    }
+  });
+  on(document, 'keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.classList?.contains('md-secret')) {
+      e.preventDefault();
+      toggleSecret(e.target);
+    }
   });
   on(el.aiProvider, 'change', syncAiProviderFields);
   on(el.aiForm, 'submit', async (e) => {
@@ -2408,8 +2688,8 @@ function wireEvents() {
   on(el.btnToggleHome, 'click', () => {
     const id = el.placeId.value;
     if (!id) return;
-    toggleHomePlace(id);
-    closeModal(el.placeModal);
+    const next = toggleHomePlace(id);
+    if (typeof next === 'boolean') syncHomeToggleBtn(next);
   });
 
   on(el.btnDeletePlace, 'click', () => {
@@ -2468,6 +2748,9 @@ function wireEvents() {
     const base = normalizeTripId(el.fbTripId.value).replace(/-[a-z0-9]{8}$/, '') || 'trip';
     el.fbTripId.value = `${base}-${randomToken(8)}`;
   });
+  on(el.btnRandomEncKey, 'click', () => {
+    el.fbEncryptionKey.value = [5, 5, 5, 5].map(randomToken).join('-');
+  });
 
   on(el.firebaseForm, 'submit', async (e) => {
     e.preventDefault();
@@ -2476,9 +2759,11 @@ function wireEvents() {
     el.btnFbConnect.textContent = 'Connecting…';
     try {
       const config = parseFirebaseConfigText(el.fbConfig.value), tripId = normalizeTripId(el.fbTripId.value);
-      await connectFirebase(config, tripId);
+      const encKey = el.fbEncryptionKey.value.trim();
+      await connectFirebase(config, tripId, encKey);
+      el.fbEncryptionKey.value = '';
       closeModal(el.dbModal);
-      showToast(`Connected to ${tripId}`);
+      showToast(`Connected to ${tripId}${encKey ? ' (encrypted)' : ''}`);
     } catch (err) {
       setErr(el.fbError, err?.message || 'Failed to connect to Firebase.');
     } finally {
@@ -2600,20 +2885,30 @@ async function boot() {
   wireEvents();
 
   const mapReady = initMap().then(() => { renderMap(); fitMapToVisible(); });
+  const hasInviteHash = window.location.hash.startsWith('#connect=');
   const invite = readInviteFromHash();
-  if (invite) {
-    try {
-      await connectFirebase(invite.config, invite.tripId);
-      history.replaceState(null, '', window.location.pathname + window.location.search);
-      showToast(`Joined shared trip "${invite.tripId}"`);
-      return await mapReady;
+  if (hasInviteHash) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (invite) {
+      try {
+        await connectFirebase(invite.config, invite.tripId, invite.encryptionKey || '', { allowCreate: false });
+        showToast(`Joined shared trip "${invite.tripId}"`);
+        return await mapReady;
+      } catch (err) {
+        console.error('Invite link connect failed:', err);
+      }
     }
-    catch (err) { console.error('Invite link connect failed:', err); showToast('Could not connect via invite link — opened Local Mode'); }
+    showToast('This link is expired.', 4200);
   }
   const saved = getSavedConnection();
   if (saved) {
-    try { await connectFirebase(saved.config, saved.tripId); return await mapReady; }
-    catch (err) { console.error('Saved Firebase connect failed:', err); showToast('Could not reach Firebase — opened Local Mode'); }
+    try { await connectFirebase(saved.config, saved.tripId, saved.encryptionKey || '', { allowCreate: false }); return await mapReady; }
+    catch (err) {
+      console.error('Saved Firebase connect failed:', err);
+      const expired = isExpiredLinkErr(err);
+      if (expired) saveConnection(null);
+      if (!hasInviteHash) showToast(expired ? 'This link is expired.' : 'Could not reach Firebase — opened Local Mode', 4200);
+    }
   }
   await connectLocal();
   await mapReady;

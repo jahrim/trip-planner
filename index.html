@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=53" />
+    <link rel="stylesheet" href="./styles.css?v=63" />
   </head>
   <body>
     <div class="app-shell">
@@ -257,8 +257,11 @@
             <input id="place-url" class="text-input" type="url" placeholder="https://www.google.com/maps/..." />
           </div>
           <div class="field">
-            <label for="place-notes">Notes</label>
-            <textarea id="place-notes" class="text-input textarea" rows="3" placeholder="Hours, tickets, tips… (supports Markdown)"></textarea>
+            <div class="field-head">
+              <label for="place-notes">Notes</label>
+              <button type="button" class="info-tip" aria-label="About Notes formatting" title="Supports Markdown: **bold**, *italic*, lists, links, and ||secrets||. Secrets are hidden until clicked and never shared when prompting your AI in-app.">ⓘ</button>
+            </div>
+            <textarea id="place-notes" class="text-input textarea" rows="3" placeholder="Hours, tickets, tips…"></textarea>
           </div>
           <div class="modal-footer">
             <button type="button" id="btn-delete-place" class="danger-btn hidden">Delete</button>
@@ -349,15 +352,25 @@
             <p class="section-desc">Connect to a Firebase database for collaborative live sharing.</p>
             <form id="firebase-form" class="firebase-form">
               <div class="field">
-                <label for="fb-trip-id">Trip Name</label>
+                <label for="fb-trip-id">Trip Name *</label>
                 <div class="copy-row">
                   <input id="fb-trip-id" class="text-input mono" type="text" placeholder="my-trip-a8k3m9" required />
                   <button id="btn-random-trip-id" class="ghost-btn" type="button" title="Append random private suffix">🎲</button>
                 </div>
               </div>
               <div class="field">
-                <label for="fb-config">Firebase Config</label>
+                <label for="fb-config">Firebase Config *</label>
                 <textarea id="fb-config" class="text-input textarea mono" rows="5" placeholder='{ "apiKey": "...", "projectId": "..." }' required></textarea>
+              </div>
+              <div class="field">
+                <div class="field-head">
+                  <label for="fb-encryption-key">Encryption Key</label>
+                  <button type="button" class="info-tip" aria-label="About Encryption Key" title="Encrypts and compresses (~50% space saved) the entire database before saving to Firebase. The key is included in invite links — avoid private passwords.">ⓘ</button>
+                </div>
+                <div class="copy-row">
+                  <input id="fb-encryption-key" class="text-input mono" type="text" placeholder="Leave blank for unencrypted" autocomplete="off" spellcheck="false" />
+                  <button id="btn-random-enc-key" class="ghost-btn" type="button" title="Generate random encryption key">🎲</button>
+                </div>
               </div>
               <div id="fb-error" class="form-error hidden"></div>
               <div class="form-actions"><button id="btn-fb-connect" type="submit" class="primary-btn">Connect</button></div>
@@ -519,6 +532,7 @@ service cloud.firestore {
               </ol>
             </details>
           </section>
+          <div class="form-warn">⚠ Using AI actions shares your trip info (places, notes, etc.) with your AI provider. Wrap secret details as <code>||secret||</code> in your notes to hide them.</div>
         </div>
       </div>
     </div>
@@ -526,6 +540,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=53"></script>
+    <script type="module" src="./src/app.js?v=62"></script>
   </body>
 </html>
