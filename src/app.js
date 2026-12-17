@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=65';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=65';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=65';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=65';
-import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=65';
+} from './gmaps.js?v=68';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=68';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=68';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=68';
+import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=68';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=65';
+} from './storage.js?v=68';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=65';
+} from './ai.js?v=68';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -80,13 +80,16 @@ const state = {
   sheetHeight: null,
   openPopupPlaceId: null,
   draggedPlaceId: null,
+  selectMode: false,
+  selectedPlaceIds: new Set(),
+  bulkTargetGroupId: '',
 };
 
 let map = null, mapStyleReady = false, searchTimer = null, toastTimer = null, focusTimer = null, radiusFitTimer = null;
 let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0, anchorGeocodeSeq = 0, connectSeq = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
 let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null, aiTestAbort = null;
-let aiAnchorMarker = null, aiPromptPrevCollapsed = null, activePopup = null, pinSpriteCanvas = null, pinGlyphCanvas = null;
+let aiAnchorMarker = null, aiPromptPrevCollapsed = null, activePopup = null, pinSpriteCanvas = null, pinGlyphCanvas = null, lastSelectedBulkId = null;
 let lastSyncedW = 0, lastSyncedH = 0, lastSyncedDpr = 0, mapResizeRaf = null;
 const pinById = new Map();
 const runtimeModelErrors = new Map();
@@ -161,6 +164,9 @@ function resetTripViewState() {
   clearAiReview();
   clearAiCandidates();
   state.selectedPlaceId = state.openPopupPlaceId = null;
+  state.selectMode = false;
+  state.selectedPlaceIds.clear();
+  lastSelectedBulkId = null;
   setDropPinMode(false);
   setAiExploreMode(false);
   closeOtherPopups();
@@ -1079,33 +1085,92 @@ function renderCategoryBar() {
     .join('');
 }
 
+function setSelectMode(on) {
+  state.selectMode = Boolean(on);
+  state.selectedPlaceIds.clear();
+  lastSelectedBulkId = null;
+  if (state.selectMode) {
+    const groups = getSortedGroups();
+    const curGid = activeGroupOrNull();
+    const otherGroup = groups.find((g) => g.id !== curGid);
+    state.bulkTargetGroupId = otherGroup ? otherGroup.id : (state.activeGroupFilter === 'unassigned' ? '__new__' : '');
+  }
+  syncPlanViewPanels();
+  renderPlacesList();
+  if (state.selectMode) el.bulkMovePills.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function getVisibleSelectedPlaces(visible = getVisiblePlaces()) {
+  return visible.filter((p) => state.selectedPlaceIds.has(p.id));
+}
+
+function renderBulkBar(visible = getVisiblePlaces()) {
+  if (!state.selectMode) return;
+  const existingIds = new Set(state.trip.places.map((p) => p.id));
+  for (const id of [...state.selectedPlaceIds]) if (!existingIds.has(id)) state.selectedPlaceIds.delete(id);
+
+  const groups = getSortedGroups();
+  const validVals = new Set(['', '__new__', ...groups.map((g) => g.id)]);
+  if (!validVals.has(state.bulkTargetGroupId)) state.bulkTargetGroupId = '';
+  const targetVal = state.bulkTargetGroupId;
+  const prevScroll = el.bulkMovePills.scrollLeft;
+
+  const pills = [
+    { id: '', label: 'Inbox', color: '#64748b', isToday: false },
+    ...groups.map((g) => ({ id: g.id, label: g.name, color: g.color, isToday: isGroupForToday(g.name) })),
+  ];
+  el.bulkMovePills.innerHTML = [
+    ...pills.map((g) => `<button type="button" class="group-tab ${targetVal === g.id ? 'active' : ''} ${g.isToday ? 'is-today' : ''}" data-bulk-group="${esc(g.id)}" role="radio" aria-checked="${targetVal === g.id}"><span class="group-dot" style="background:${esc(g.color)}"></span><span>${esc(g.label)}</span></button>`),
+    `<button type="button" class="group-tab bulk-new-pill ${targetVal === '__new__' ? 'active' : ''}" data-bulk-group="__new__" role="radio" aria-checked="${targetVal === '__new__'}">+ New</button>`,
+  ].join('');
+  el.bulkMovePills.scrollLeft = prevScroll;
+
+  const selected = getVisibleSelectedPlaces(visible);
+  const targetGid = targetVal === '__new__' ? '__new__' : (targetVal || null);
+  const canMove = selected.length > 0 && (targetGid === '__new__' || selected.some((p) => (p.groupId || null) !== targetGid));
+
+  el.bulkCount.textContent = `${selected.length} selected`;
+  el.btnBulkAll.textContent = visible.length > 0 && selected.length === visible.length ? 'Clear' : 'Select all';
+  el.btnBulkAll.disabled = visible.length === 0;
+  el.btnBulkMove.disabled = !canMove;
+  el.btnBulkDelete.disabled = selected.length === 0;
+}
+
 function renderPlacesList() {
+  const prevScroll = el.placesList.scrollTop;
   const visible = getVisiblePlaces();
   if (!visible.length) {
     el.placesList.innerHTML = state.searchFilter
       ? `<div class="empty-state"><strong>No saved matches for “${esc(state.searchFilter)}”</strong>Press <strong>+</strong> (or Enter) to search OpenStreetMap and add it.</div>`
       : '<div class="empty-state"><strong>No places yet</strong>Search, paste a Google Maps link, or drop a pin.</div>';
+    renderBulkBar(visible);
     return;
   }
 
-  const draggable = state.activeGroupFilter !== 'all' && state.activeGroupFilter !== 'unassigned' && state.activeCategoryFilter === 'all' && !state.searchFilter && state.placeSort === 'default';
+  const selecting = state.selectMode;
+  const draggable = !selecting && state.activeGroupFilter !== 'all' && state.activeGroupFilter !== 'unassigned' && state.activeCategoryFilter === 'all' && !state.searchFilter && state.placeSort === 'default';
   const { stopNumberById, todayGroupIds } = getGroupMeta();
+  const headerBar = selecting
+    ? ''
+    : `<div class="places-list-bar"><span class="places-list-count">${visible.length} place${visible.length === 1 ? '' : 's'}</span><button class="mini-btn bulk-start-btn" type="button" title="Select places to move or delete">☑ Select</button></div>`;
 
-  el.placesList.innerHTML = visible.map((p) => {
+  el.placesList.innerHTML = headerBar + visible.map((p) => {
     const color = getGroupColor(state.trip.groups, p.groupId);
     const cat = getCategory(p.category);
     const isToday = Boolean(p.groupId && todayGroupIds.has(p.groupId));
     const stopNum = stopNumberById.get(p.id);
     const stats = getRatingStats(p);
     const isHome = Boolean(p.isHome);
+    const isChecked = selecting && state.selectedPlaceIds.has(p.id);
     const meta = [
       isHome ? '<span class="meta-pill home-pill">🏠 Home</span>' : '',
       p.time ? `<span class="meta-pill">${esc(p.time)}</span>` : '',
       stats.count ? `<span class="score-chip" title="${esc(stats.tooltip)}"><span class="star-icon">★</span> ${stats.formatted}</span>` : '',
     ].filter(Boolean).join('');
 
-    return `<article class="place-card ${state.selectedPlaceId === p.id ? 'selected' : ''} ${isToday ? 'is-today' : ''}" style="border-left-color:${esc(color)}" data-place-id="${esc(p.id)}" draggable="${draggable}">
+    return `<article class="place-card ${state.selectedPlaceId === p.id && !selecting ? 'selected' : ''} ${isChecked ? 'bulk-selected' : ''} ${isToday ? 'is-today' : ''}" style="border-left-color:${esc(color)}" data-place-id="${esc(p.id)}" draggable="${draggable}"${selecting ? ` role="checkbox" aria-checked="${isChecked}"` : ''}>
       <div class="place-card-top"><div class="place-title-group">
+        ${selecting ? `<span class="select-check ${isChecked ? 'checked' : ''}" aria-hidden="true">${isChecked ? '✓' : ''}</span>` : ''}
         <span class="stop-badge" style="background:${esc(isHome ? '#0f172a' : color)}">${stopNum ? `<span>${stopNum}</span>` : ''}<span class="stop-badge-icon">${isHome ? '🏠' : cat.icon}</span></span>
         <div class="place-header-col">
           <div class="place-name">${esc(p.name)}</div>
@@ -1115,6 +1180,8 @@ function renderPlacesList() {
       </div></div>
     </article>`;
   }).join('');
+  el.placesList.scrollTop = prevScroll;
+  renderBulkBar(visible);
 }
 
 const highlightSelectedCard = () =>
@@ -1192,6 +1259,7 @@ function syncPlanViewPanels() {
   el.aiPromptPanel.classList.toggle('hidden', !prompting);
   el.aiReviewPanel.classList.toggle('hidden', !reviewing);
   el.placesList.classList.toggle('hidden', prompting || reviewing);
+  el.bulkBar.classList.toggle('hidden', prompting || reviewing || !state.selectMode);
 }
 
 function renderFilterToggle() {
@@ -1818,6 +1886,7 @@ const getActiveChips = (container) => [...container.querySelectorAll('.opt-chip.
 
 function showAiPrompt(ctx, { title, desc, label, placeholder, btnText }) {
   cancelAiPromptReq();
+  if (state.selectMode) setSelectMode(false);
   if (state.dropPinMode) setDropPinMode(false);
   if (state.aiExploreMode) setAiExploreMode(false);
   const wasCollapsed = state.sidebarCollapsed;
@@ -2155,11 +2224,89 @@ function wireEvents() {
   });
 
   on(el.placesList, 'click', (e) => {
+    if (e.target.closest('.bulk-start-btn')) return setSelectMode(true);
     if (e.target.closest('button, a, .md-secret')) return;
     const card = e.target.closest('.place-card');
     if (!card) return;
+    const pid = card.dataset.placeId;
+    if (state.selectMode) {
+      const visible = getVisiblePlaces();
+      const willSelect = !state.selectedPlaceIds.has(pid);
+      if (e.shiftKey && lastSelectedBulkId) {
+        const ids = visible.map((p) => p.id);
+        const a = ids.indexOf(lastSelectedBulkId), b = ids.indexOf(pid);
+        if (a >= 0 && b >= 0) {
+          for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+            willSelect ? state.selectedPlaceIds.add(ids[i]) : state.selectedPlaceIds.delete(ids[i]);
+          }
+        }
+      } else {
+        willSelect ? state.selectedPlaceIds.add(pid) : state.selectedPlaceIds.delete(pid);
+      }
+      lastSelectedBulkId = pid;
+      renderPlacesList();
+      return;
+    }
     if (isMobile()) setSidebarCollapsed(true);
-    focusPlaceOnMap(card.dataset.placeId);
+    focusPlaceOnMap(pid);
+  });
+
+  on(el.btnBulkDone, 'click', () => setSelectMode(false));
+  on(el.bulkMovePills, 'click', (e) => {
+    const pill = e.target.closest('[data-bulk-group]');
+    if (!pill) return;
+    state.bulkTargetGroupId = pill.dataset.bulkGroup;
+    renderBulkBar();
+  });
+  on(el.btnBulkAll, 'click', () => {
+    const visible = getVisiblePlaces();
+    const allSelected = visible.length > 0 && visible.every((p) => state.selectedPlaceIds.has(p.id));
+    visible.forEach((p) => (allSelected ? state.selectedPlaceIds.delete(p.id) : state.selectedPlaceIds.add(p.id)));
+    lastSelectedBulkId = null;
+    renderPlacesList();
+  });
+  on(el.btnBulkMove, 'click', () => {
+    const selected = getVisibleSelectedPlaces();
+    if (!selected.length) return;
+    let targetVal = state.bulkTargetGroupId;
+    let newGroup = null;
+    if (targetVal === '__new__') {
+      const used = new Set(state.trip.groups.map((g) => g.name));
+      let n = state.trip.groups.length + 1;
+      while (used.has(`Group ${n}`)) n++;
+      const name = (window.prompt('New group name:', `Group ${n}`) || '').trim();
+      if (!name) return;
+      newGroup = { id: uid('group'), name: name.slice(0, 60), color: pickNextGroupColor(state.trip.groups) };
+      targetVal = newGroup.id;
+    }
+    const targetGid = targetVal || null;
+    const moveIds = selected.filter((p) => (p.groupId || null) !== targetGid).map((p) => p.id);
+    if (!moveIds.length) return;
+    const targetLabel = newGroup ? `"${newGroup.name}"` : targetGid ? `"${state.trip.groups.find((g) => g.id === targetGid)?.name || 'group'}"` : 'Inbox';
+    setSelectMode(false);
+    commitTrip((t) => {
+      if (newGroup) t.groups.push(newGroup);
+      let nextOrder = t.places.filter((p) => (p.groupId || null) === targetGid).length;
+      const byId = mapById(t.places);
+      for (const id of moveIds) {
+        const p = byId.get(id);
+        if (p && (p.groupId || null) !== targetGid) { p.groupId = targetGid; p.order = nextOrder++; }
+      }
+    });
+    showToast(`Moved ${moveIds.length} place${moveIds.length === 1 ? '' : 's'} to ${targetLabel}`);
+  });
+  on(el.btnBulkDelete, 'click', () => {
+    const selected = getVisibleSelectedPlaces();
+    if (!selected.length) return;
+    if (!window.confirm(`Delete ${selected.length} selected place${selected.length === 1 ? '' : 's'}?`)) return;
+    const delSet = new Set(selected.map((p) => p.id));
+    setSelectMode(false);
+    clearTimeout(focusTimer);
+    commitTrip((t) => {
+      t.places = t.places.filter((p) => !delSet.has(p.id));
+      (t.expenses || []).forEach((x) => { if (x.placeId && delSet.has(x.placeId)) x.placeId = null; });
+    });
+    showToast(`Deleted ${delSet.size} place${delSet.size === 1 ? '' : 's'}`);
   });
 
   on(el.placesList, 'dragstart', (e) => {
@@ -2682,6 +2829,7 @@ function wireEvents() {
         return;
       }
       if (aiPromptContext) closeAiPrompt();
+      if (state.selectMode) setSelectMode(false);
       setSettingsMenuOpen(false);
       closeOtherPopups();
       setAiExploreMode(false);

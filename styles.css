@@ -58,6 +58,7 @@ body.resizing-sidebar .sidebar, body.resizing-sidebar .drawer-handle { transitio
 .ghost-btn { background: var(--surface); color: var(--text); border: 1px solid var(--border); font-weight: 500; padding: 7px 12px; }
 .ghost-btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
 .danger-btn { background: var(--danger); color: #fff; border: 1px solid var(--danger); }
+.danger-btn:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
 .danger-btn-outline { background: var(--surface); color: var(--danger); border: 1px solid #fecaca; font-weight: 500; padding: 7px 12px; }
 .danger-btn-outline:hover:not(:disabled) { background: var(--danger-soft); }
 .danger-btn:disabled, .danger-btn-outline:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -245,6 +246,28 @@ select.text-input { height: 36px; text-overflow: ellipsis; }
 }
 .place-card:hover { box-shadow: var(--shadow-md); border-color: var(--border-strong); }
 .place-card.selected { box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.25); }
+.place-card.bulk-selected { background: #f5f7ff; border-color: #a5b4fc; }
+.places-list-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; margin-bottom: -2px; }
+.places-list-count { font-size: 11.5px; font-weight: 600; color: var(--text-muted); }
+.select-check {
+  width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--border-strong); background: var(--surface);
+  color: transparent; font-size: 12px; font-weight: 800; line-height: 1; margin-top: 3px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center; transition: all 0.12s;
+}
+.select-check.checked { background: var(--accent); border-color: var(--accent); color: #fff; }
+.bulk-bar {
+  flex-shrink: 0; padding: 9px 12px; background: var(--surface); border-top: 1px solid var(--border);
+  box-shadow: 0 -4px 14px rgba(15, 23, 42, 0.06); display: flex; flex-direction: column; gap: 7px;
+}
+.bulk-bar-top, .bulk-top-actions, .bulk-bar-actions { display: flex; align-items: center; gap: 6px; }
+.bulk-bar-top { justify-content: space-between; }
+.bulk-count { font-size: 12.5px; font-weight: 700; color: var(--text); }
+.bulk-pills { gap: 5px; padding-right: 14px; }
+.bulk-pills .group-tab { padding: 5px 10px; font-size: 12px; }
+.bulk-pills .bulk-new-pill { border-style: dashed; color: var(--accent); border-color: var(--border-strong); }
+.bulk-pills .bulk-new-pill.active { border-style: solid; background: var(--accent); border-color: var(--accent); color: #fff; }
+.bulk-btn { height: 32px; padding: 0 11px; font-size: 12.5px; flex-shrink: 0; }
+.primary-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .place-card.is-today { background: #fffdf5; border-color: #fcd34d; }
 .place-card.is-today:hover { border-color: #f59e0b; }
 .place-card[draggable="true"] { cursor: grab; }

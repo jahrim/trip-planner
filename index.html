@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=66" />
+    <link rel="stylesheet" href="./styles.css?v=69" />
   </head>
   <body>
     <div class="app-shell">
@@ -158,6 +158,20 @@
             </section>
             <section id="ai-review-panel" class="ai-review-panel hidden" aria-live="polite"></section>
             <section id="places-list" class="places-list" aria-live="polite"></section>
+            <div id="bulk-bar" class="bulk-bar hidden">
+              <div class="bulk-bar-top">
+                <span id="bulk-count" class="bulk-count">0 selected</span>
+                <div class="bulk-top-actions">
+                  <button id="btn-bulk-all" class="mini-btn" type="button">Select all</button>
+                  <button id="btn-bulk-done" class="mini-btn" type="button">Done</button>
+                </div>
+              </div>
+              <div class="bulk-bar-actions">
+                <div id="bulk-move-pills" class="group-tabs bulk-pills" role="radiogroup" aria-label="Move selected places to group"></div>
+                <button id="btn-bulk-move" class="primary-btn bulk-btn" type="button" disabled>Move</button>
+                <button id="btn-bulk-delete" class="danger-btn bulk-btn" type="button" title="Delete selected places" aria-label="Delete selected places" disabled><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5m-6.5 0 .7 8.4a1.2 1.2 0 0 0 1.2 1.1h5.2a1.2 1.2 0 0 0 1.2-1.1l.7-8.4M6.5 7.5v3.8M9.5 7.5v3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              </div>
+            </div>
           </div>
 
           <div id="expenses-view" class="panel-view hidden">
@@ -544,6 +558,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=65"></script>
+    <script type="module" src="./src/app.js?v=68"></script>
   </body>
 </html>
