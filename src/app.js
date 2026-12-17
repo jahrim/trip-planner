@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=48';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=48';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=48';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=48';
-import { renderMarkdown, renderMarkdownInline } from './markdown.js?v=48';
+} from './gmaps.js?v=49';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=49';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=49';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=49';
+import { renderMarkdown, renderMarkdownInline } from './markdown.js?v=49';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=48';
+} from './storage.js?v=49';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=48';
+} from './ai.js?v=49';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -604,9 +604,9 @@ function renderMap() {
           <div class="popup-sub">${group ? `${stopNum ? `#${stopNum} · ` : ''}${esc(group.name)}` : 'Inbox'}${place.time ? ` · ${esc(place.time)}` : ''}${place.addedBy ? ` · ${esc(place.addedBy)}` : ''}</div>
           ${place.notes ? `<div class="popup-notes md-content">${renderMarkdown(place.notes)}</div>` : ''}
           <div class="popup-actions">
-            <button class="mini-btn popup-vote-toggle" type="button" title="${esc(stats.tooltip)}">${stats.count ? `★ ${stats.formatted}` : '★ Vote'}</button>
             <a class="mini-btn" href="${esc(buildGoogleMapsLink(place))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
             <button class="mini-btn popup-edit-btn" type="button">✎ Edit</button>
+            <button class="mini-btn popup-vote-toggle" type="button" title="${esc(stats.tooltip)}">${stats.count ? `★ ${stats.formatted}` : '★ Vote'}</button>
             ${state.aiConfig ? `<button class="mini-btn ai-mini-btn popup-nearby-btn" type="button" title="Suggest nearby places using the connected model" aria-label="Suggest nearby">✨</button>` : ''}
           </div>
           <div class="popup-rating hidden">

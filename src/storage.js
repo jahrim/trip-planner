@@ -1,6 +1,6 @@
-import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=48';
-import { normalizeCurrency } from './expenses.js?v=48';
-import { validCoords } from './gmaps.js?v=48';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=49';
+import { normalizeCurrency } from './expenses.js?v=49';
+import { validCoords } from './gmaps.js?v=49';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
