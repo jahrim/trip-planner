@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=71" />
+    <link rel="stylesheet" href="./styles.css?v=73" />
   </head>
   <body>
     <div class="app-shell">
@@ -20,10 +20,18 @@
                   <button id="btn-clear-search" class="input-clear-btn hidden" type="button" title="Clear" aria-label="Clear search">✕</button>
                 </div>
                 <button id="btn-smart-add" class="accent-btn" type="button" title="Add place" aria-label="Add place"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
-                <button id="btn-sort-places" class="filter-toggle-btn sort-toggle-btn" type="button" title="Sort by rating" aria-label="Sort by rating" aria-pressed="false">
-                  <svg id="sort-icon-default" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3v10m0 0-2.5-2.5M5 13l2.5-2.5M11 13V3m0 0L8.5 5.5M11 3l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                  <span id="sort-icon-active" class="sort-badge hidden">★↓</span>
-                </button>
+                <div class="sort-anchor">
+                  <button id="btn-sort-places" class="filter-toggle-btn sort-toggle-btn" type="button" title="Sort places" aria-label="Sort places" aria-haspopup="menu" aria-expanded="false">
+                    <svg id="sort-icon-default" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3v10m0 0-2.5-2.5M5 13l2.5-2.5M11 13V3m0 0L8.5 5.5M11 3l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span id="sort-icon-active" class="sort-badge hidden">★↓</span>
+                  </button>
+                  <div id="sort-popover" class="settings-popover sort-popover hidden" role="menu" aria-label="Sort places">
+                    <button class="popover-item sort-option active" type="button" role="menuitemradio" data-sort="default" aria-checked="true"><span class="popover-item-icon" aria-hidden="true">⇅</span><span>Default order</span></button>
+                    <button class="popover-item sort-option" type="button" role="menuitemradio" data-sort="rating-desc" aria-checked="false"><span class="popover-item-icon" aria-hidden="true">★↓</span><span>Highest rating</span></button>
+                    <button class="popover-item sort-option" type="button" role="menuitemradio" data-sort="rating-asc" aria-checked="false"><span class="popover-item-icon" aria-hidden="true">★↑</span><span>Lowest rating</span></button>
+                    <button class="popover-item sort-option" type="button" role="menuitemradio" data-sort="unrated-me" aria-checked="false"><span class="popover-item-icon" aria-hidden="true">☆↑</span><span>Unrated by me</span></button>
+                  </div>
+                </div>
                 <button id="btn-toggle-filters" class="filter-toggle-btn" type="button" title="Show filters" aria-label="Show filters" aria-pressed="false">
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 4h12M4.5 8h7M6.5 12h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
                   <span id="filter-active-dot" class="filter-active-dot hidden"></span>
@@ -558,6 +566,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=71"></script>
+    <script type="module" src="./src/app.js?v=73"></script>
   </body>
 </html>

@@ -103,9 +103,15 @@ select.text-input { height: 36px; text-overflow: ellipsis; }
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 .filter-toggle-btn:hover, .filter-toggle-btn.active { background: var(--surface-subtle); color: var(--text); }
+.sort-anchor { position: relative; display: flex; flex-shrink: 0; }
 .sort-toggle-btn.active { border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }
 .sort-toggle-btn.active:hover { background: #e0e7ff; border-color: var(--accent); color: var(--accent-hover); }
 .sort-badge { font-size: 11.5px; font-weight: 700; line-height: 1; letter-spacing: -0.04em; }
+.settings-popover.sort-popover { width: 196px; z-index: 810; padding: 6px; gap: 2px; }
+.popover-item.sort-option { padding: 7px 9px; font-size: 12.5px; }
+.sort-option .popover-item-icon { width: 20px; text-align: center; font-size: 12.5px; font-weight: 700; }
+.sort-option.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.sort-option.active::after { content: '✓'; margin-left: auto; font-size: 12px; font-weight: 700; }
 .ai-trigger-btn { font-size: 14px; border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }
 .ai-trigger-btn:hover { background: #e0e7ff; border-color: var(--accent); color: var(--accent-hover); }
 .ai-mini-btn { border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }

@@ -219,6 +219,10 @@ function getVisiblePlaces() {
   }
   const rank = new Map(getSortedGroups().map((g, i) => [g.id, (isGroupForToday(g.name) ? 0 : 10000) + i]));
   const byDefault = (a, b) => ((rank.get(a.groupId) ?? 99999) - (rank.get(b.groupId) ?? 99999)) || (a.order - b.order);
+  if (state.placeSort === 'unrated-me') {
+    const unrated = new Map(list.map((p) => [p.id, getRatingStats(p).myScore === null ? 0 : 1]));
+    return list.sort((a, b) => (unrated.get(a.id) - unrated.get(b.id)) || byDefault(a, b));
+  }
   if (state.placeSort === 'rating-desc' || state.placeSort === 'rating-asc') {
     const dir = state.placeSort === 'rating-desc' ? -1 : 1;
     const stats = new Map(list.map((p) => [p.id, getRatingStats(p)]));
@@ -473,7 +477,8 @@ function getRatingStats(place) {
   const count = entries.length;
   const avg = count ? entries.reduce((s, [, v]) => s + +v, 0) / count : null;
   const formatted = avg !== null ? String(+avg.toFixed(1)) : '';
-  const myScore = Object.hasOwn(ratings, state.userName) ? +ratings[state.userName] : null;
+  const myRaw = Object.hasOwn(ratings, state.userName) ? +ratings[state.userName] : NaN;
+  const myScore = Number.isFinite(myRaw) && myRaw >= 0 && myRaw <= 5 ? myRaw : null;
   const tooltip = count
     ? `${formatted}/5 (${count} ${count === 1 ? 'vote' : 'votes'}): ${entries.map(([u, s]) => `${u} ${s}★`).join(', ')}`
     : 'Not rated yet';
@@ -1265,6 +1270,18 @@ function syncPlanViewPanels() {
   el.bulkBar.classList.toggle('hidden', prompting || reviewing || !state.selectMode);
 }
 
+const PLACE_SORT_META = {
+  default: { badge: '', tip: 'Sort places' },
+  'rating-desc': { badge: '★↓', tip: 'Sorted: Highest rating' },
+  'rating-asc': { badge: '★↑', tip: 'Sorted: Lowest rating' },
+  'unrated-me': { badge: '☆↑', tip: 'Sorted: Unrated by me' },
+};
+
+function setSortMenuOpen(open) {
+  el.sortPopover.classList.toggle('hidden', !open);
+  el.btnSortPlaces.setAttribute('aria-expanded', String(open));
+}
+
 function renderFilterToggle() {
   const v = state.filtersVisible;
   syncPlanViewPanels();
@@ -1273,17 +1290,19 @@ function renderFilterToggle() {
   el.btnToggleFilters.title = v ? 'Hide filters' : 'Show filters';
   el.btnToggleFilters.setAttribute('aria-label', v ? 'Hide filters' : 'Show filters');
   el.filterActiveDot.classList.toggle('hidden', v || (state.activeGroupFilter === 'all' && state.activeCategoryFilter === 'all'));
-  const sort = state.placeSort, sortActive = sort !== 'default';
-  const sortTip = sort === 'rating-desc' ? 'Sorted by highest rating (click for lowest)'
-    : sort === 'rating-asc' ? 'Sorted by lowest rating (click for default order)'
-    : 'Sort by rating';
+  const sort = PLACE_SORT_META[state.placeSort] ? state.placeSort : 'default';
+  const meta = PLACE_SORT_META[sort], sortActive = sort !== 'default';
   el.btnSortPlaces.classList.toggle('active', sortActive);
-  el.btnSortPlaces.setAttribute('aria-pressed', String(sortActive));
-  el.btnSortPlaces.title = sortTip;
-  el.btnSortPlaces.setAttribute('aria-label', sortTip);
+  el.btnSortPlaces.title = meta.tip;
+  el.btnSortPlaces.setAttribute('aria-label', meta.tip);
   el.sortIconDefault.classList.toggle('hidden', sortActive);
   el.sortIconActive.classList.toggle('hidden', !sortActive);
-  if (sortActive) el.sortIconActive.textContent = sort === 'rating-desc' ? '★↓' : '★↑';
+  if (sortActive) el.sortIconActive.textContent = meta.badge;
+  el.sortPopover.querySelectorAll('[data-sort]').forEach((btn) => {
+    const active = btn.dataset.sort === sort;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', String(active));
+  });
 }
 
 function renderAiReview() {
@@ -2422,17 +2441,23 @@ function wireEvents() {
 
   on(document, 'pointerdown', (e) => {
     if (!e.target.closest('.menu-anchor')) setSettingsMenuOpen(false);
+    if (!e.target.closest('.sort-anchor')) setSortMenuOpen(false);
     if (!e.target.closest('.add-panel')) hideSearchResults();
   });
 
   // Smart search / URL bar & filters
   on(el.btnSmartAdd, 'click', handleSmartAdd);
   on(el.btnSortPlaces, 'click', () => {
-    const order = ['default', 'rating-desc', 'rating-asc'];
-    state.placeSort = order[(order.indexOf(state.placeSort) + 1) % order.length];
+    hideSearchResults();
+    setSortMenuOpen(el.sortPopover.classList.contains('hidden'));
+  });
+  on(el.sortPopover, 'click', (e) => {
+    const opt = e.target.closest('[data-sort]');
+    if (!opt || !PLACE_SORT_META[opt.dataset.sort]) return;
+    state.placeSort = opt.dataset.sort;
+    setSortMenuOpen(false);
     renderFilterToggle();
     renderPlacesList();
-    showToast(state.placeSort === 'rating-desc' ? 'Sorted by highest rating' : state.placeSort === 'rating-asc' ? 'Sorted by lowest rating' : 'Default order', 1800);
   });
   on(el.btnToggleFilters, 'click', () => { state.filtersVisible = !state.filtersVisible; renderFilterToggle(); });
   on(el.btnClearSearch, 'click', () => { clearSearchInput(); el.smartInput.focus(); });
@@ -2845,6 +2870,7 @@ function wireEvents() {
       if (aiPromptContext) closeAiPrompt();
       if (state.selectMode) setSelectMode(false);
       setSettingsMenuOpen(false);
+      setSortMenuOpen(false);
       closeOtherPopups();
       setAiExploreMode(false);
       return setDropPinMode(false);
