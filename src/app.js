@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=49';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=49';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=49';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=49';
-import { renderMarkdown, renderMarkdownInline } from './markdown.js?v=49';
+} from './gmaps.js?v=53';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=53';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=53';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=53';
+import { renderMarkdown, renderMarkdownInline } from './markdown.js?v=53';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
   hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=49';
+} from './storage.js?v=53';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=49';
+} from './ai.js?v=53';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -582,26 +582,40 @@ function renderMap() {
   const orderPreview = new Map((state.aiOrderReview?.orderedIds || []).map((pid, idx) => [pid, idx + 1]));
 
   const { stopNumberById, todayGroupIds } = getGroupMeta();
-  for (const place of state.aiClusterReview?.length ? state.trip.places : getVisiblePlaces()) {
+  const visible = state.aiClusterReview?.length ? state.trip.places : getVisiblePlaces();
+  const visibleIds = new Set(visible.map((p) => p.id));
+  const homePlace = state.trip.places.find((p) => p.isHome);
+  const mapPlaces = homePlace && !visibleIds.has(homePlace.id) ? [...visible, homePlace] : visible;
+
+  for (const place of mapPlaces) {
     const preview = clusterPreview.get(place.id);
     const orderNum = orderPreview.get(place.id);
-    const color = preview ? preview.color : getGroupColor(state.trip.groups, place.groupId);
+    const isHome = Boolean(place.isHome);
+    const inView = visibleIds.has(place.id);
+    const color = isHome ? '#0f172a' : preview ? preview.color : getGroupColor(state.trip.groups, place.groupId);
     const cat = getCategory(place.category);
-    const stopNum = preview ? preview.stopNum : orderNum ?? stopNumberById.get(place.id);
+    const icon = isHome ? '🏠' : cat.icon;
+    const stopNum = inView ? (preview ? preview.stopNum : orderNum ?? stopNumberById.get(place.id)) : undefined;
     const group = state.trip.groups.find((g) => g.id === place.groupId);
-    const isToday = !preview && Boolean(place.groupId && todayGroupIds.has(place.groupId));
-    const isDimmed = Boolean(state.aiClusterReview?.length && state.aiFocusedClusterId && preview?.clusterId !== state.aiFocusedClusterId && !(place.groupId && focusedGroups.has(place.groupId)));
+    const isToday = !isHome && !preview && Boolean(place.groupId && todayGroupIds.has(place.groupId));
+    const isDimmed = !isHome && Boolean(state.aiClusterReview?.length && state.aiFocusedClusterId && preview?.clusterId !== state.aiFocusedClusterId && !(place.groupId && focusedGroups.has(place.groupId)));
     const stats = getRatingStats(place);
     const starDisplay = stats.myScore !== null ? stats.myScore : Math.round(stats.avg || 0);
     const starsHtml = [1, 2, 3, 4, 5].map((n) => `<button type="button" class="rate-star-btn ${n <= starDisplay ? 'filled' : ''}" data-score="${n}" title="Rate ${n}/5" aria-label="Rate ${n} out of 5">★</button>`).join('');
+    const subParts = [
+      isHome ? 'Current home' : '',
+      group ? `${stopNum ? `#${stopNum} · ` : ''}${group.name}` : 'Inbox',
+      place.time || '',
+      place.addedBy || '',
+    ].filter(Boolean);
 
     addMapPin(markerById, place.id, [place.lng, place.lat], {
-      cls: `custom-pin-wrap ${isToday ? 'is-today' : ''} ${preview || orderNum ? 'is-cluster-preview' : ''} ${isDimmed ? 'is-dimmed' : ''}`,
-      color, icon: cat.icon, badge: stopNum, zIndex: isToday || preview ? '10' : '',
+      cls: `custom-pin-wrap ${isHome ? 'is-home' : ''} ${isToday ? 'is-today' : ''} ${preview || orderNum ? 'is-cluster-preview' : ''} ${isDimmed ? 'is-dimmed' : ''}`,
+      color, icon, badge: stopNum, zIndex: isHome ? '16' : isToday || preview ? '10' : '',
       popupHtml: `
         <div class="popup-box" data-place-id="${esc(place.id)}">
-          <div class="popup-title">${cat.icon} ${esc(place.name)}</div>
-          <div class="popup-sub">${group ? `${stopNum ? `#${stopNum} · ` : ''}${esc(group.name)}` : 'Inbox'}${place.time ? ` · ${esc(place.time)}` : ''}${place.addedBy ? ` · ${esc(place.addedBy)}` : ''}</div>
+          <div class="popup-title">${icon} ${esc(place.name)}</div>
+          <div class="popup-sub">${esc(subParts.join(' · '))}</div>
           ${place.notes ? `<div class="popup-notes md-content">${renderMarkdown(place.notes)}</div>` : ''}
           <div class="popup-actions">
             <a class="mini-btn" href="${esc(buildGoogleMapsLink(place))}" target="_blank" rel="noopener noreferrer">↗ Maps</a>
@@ -696,7 +710,8 @@ function fitMapToPoints(points) {
 function fitMapToVisible() {
   if (!map) return;
   const visible = getVisiblePlaces();
-  visible.length ? fitMapToPoints(visible) : map.jumpTo({ center: [10, 20], zoom: 2 });
+  const home = !visible.length ? state.trip.places.find((p) => p.isHome) : null;
+  visible.length ? fitMapToPoints(visible) : home ? fitMapToPoints([home]) : map.jumpTo({ center: [10, 20], zoom: 2 });
 }
 
 function focusPlaceOnMap(placeId) {
@@ -812,7 +827,7 @@ function renderPlacesList() {
   if (!visible.length) {
     el.placesList.innerHTML = state.searchFilter
       ? `<div class="empty-state"><strong>No saved matches for “${esc(state.searchFilter)}”</strong>Press <strong>Add</strong> (or Enter) to search OpenStreetMap and add it.</div>`
-      : '<div class="empty-state"><strong>No places yet</strong>Search, paste a URL, or drop a pin.</div>';
+      : '<div class="empty-state"><strong>No places yet</strong>Search, paste a Google Maps link, or drop a pin.</div>';
     return;
   }
 
@@ -825,14 +840,16 @@ function renderPlacesList() {
     const isToday = Boolean(p.groupId && todayGroupIds.has(p.groupId));
     const stopNum = stopNumberById.get(p.id);
     const stats = getRatingStats(p);
+    const isHome = Boolean(p.isHome);
     const meta = [
+      isHome ? '<span class="meta-pill home-pill">🏠 Home</span>' : '',
       p.time ? `<span class="meta-pill">${esc(p.time)}</span>` : '',
       stats.count ? `<span class="score-chip" title="${esc(stats.tooltip)}"><span class="star-icon">★</span> ${stats.formatted}</span>` : '',
     ].filter(Boolean).join('');
 
     return `<article class="place-card ${state.selectedPlaceId === p.id ? 'selected' : ''} ${isToday ? 'is-today' : ''}" style="border-left-color:${esc(color)}" data-place-id="${esc(p.id)}" draggable="${draggable}">
       <div class="place-card-top"><div class="place-title-group">
-        <span class="stop-badge" style="background:${esc(color)}">${stopNum ? `<span>${stopNum}</span>` : ''}<span class="stop-badge-icon">${cat.icon}</span></span>
+        <span class="stop-badge" style="background:${esc(isHome ? '#0f172a' : color)}">${stopNum ? `<span>${stopNum}</span>` : ''}<span class="stop-badge-icon">${isHome ? '🏠' : cat.icon}</span></span>
         <div class="place-header-col">
           <div class="place-name">${esc(p.name)}</div>
           ${meta ? `<div class="place-meta">${meta}</div>` : ''}
@@ -1052,6 +1069,14 @@ function renderAll() {
 
 // ---------- Mutations & Modals ----------
 
+function toggleHomePlace(placeId) {
+  const cur = state.trip.places.find((p) => p.id === placeId);
+  if (!cur) return;
+  const next = !cur.isHome;
+  commitTrip((t) => { for (const p of t.places) p.isHome = p.id === placeId ? next : false; });
+  showToast(next ? `Set "${cur.name}" as current home` : 'Cleared current home');
+}
+
 function setRating(placeId, score) {
   const clamped = clamp(score, 0, 5);
   commitTrip((t) => {
@@ -1168,6 +1193,13 @@ function openPlaceModal(p = {}) {
   el.placeCategory.innerHTML = [...CATEGORIES].sort((a, b) => cmpAlpha(a.label, b.label)).map((c) => `<option value="${esc(c.id)}">${c.icon} ${esc(c.label)}</option>`).join('');
   el.placeCategory.value = p.category || 'sight';
   el.btnDeletePlace.classList.toggle('hidden', !isEdit);
+  el.btnToggleHome.classList.toggle('hidden', !isEdit);
+  if (isEdit) {
+    const isHome = Boolean(p.isHome);
+    el.btnToggleHome.textContent = isHome ? '🏠 Unset home' : '🏠 Set home';
+    el.btnToggleHome.classList.toggle('home-active', isHome);
+    el.btnToggleHome.title = isHome ? 'Remove current home status' : 'Always display this place on the map as current home';
+  }
   el.placeModal.classList.remove('hidden');
   el.placeName.focus();
 }
@@ -1645,7 +1677,7 @@ function acceptCandidate(candId) {
     t.places.push({
       id: savedId, name: cand.name, lat: cand.lat, lng: cand.lng, groupId: targetGid,
       category: cand.category || 'sight', time: '', sourceUrl: cand.sourceUrl || '', notes: cand.notes || '',
-      order: t.places.filter((p) => p.groupId === targetGid).length, addedBy: state.userName, ratings: {},
+      order: t.places.filter((p) => p.groupId === targetGid).length, addedBy: state.userName, isHome: false, ratings: {},
     });
   });
   ensurePlaceVisible(state.trip.places.find((p) => p.id === savedId));
@@ -2364,13 +2396,20 @@ function wireEvents() {
         Object.assign(existing, fields);
         if (moved) existing.order = t.places.filter((p) => p.groupId === fields.groupId && p.id !== id).length;
       } else {
-        t.places.push({ id: savedId, ...fields, order: t.places.filter((p) => p.groupId === fields.groupId).length, addedBy: state.userName, ratings: {} });
+        t.places.push({ id: savedId, ...fields, order: t.places.filter((p) => p.groupId === fields.groupId).length, addedBy: state.userName, isHome: false, ratings: {} });
       }
     });
     closeModal(el.placeModal);
     ensurePlaceVisible(state.trip.places.find((p) => p.id === savedId));
     focusPlaceOnMap(savedId);
     showToast(id ? 'Place updated' : `Added "${name}"`);
+  });
+
+  on(el.btnToggleHome, 'click', () => {
+    const id = el.placeId.value;
+    if (!id) return;
+    toggleHomePlace(id);
+    closeModal(el.placeModal);
   });
 
   on(el.btnDeletePlace, 'click', () => {
@@ -2525,7 +2564,11 @@ function wireEvents() {
       } else {
         const saved = await commitTrip((t) => {
           const base = t.places.filter((p) => !p.groupId).length;
-          imported.places.forEach((p, i) => { p.order = base + i; });
+          let hasHome = t.places.some((p) => p.isHome);
+          imported.places.forEach((p, i) => {
+            p.order = base + i;
+            if (p.isHome) { if (hasHome) p.isHome = false; else hasHome = true; }
+          });
           t.places.push(...imported.places);
         });
         fitMapToVisible();

@@ -1,6 +1,6 @@
-import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=49';
-import { normalizeCurrency } from './expenses.js?v=49';
-import { validCoords } from './gmaps.js?v=49';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=53';
+import { normalizeCurrency } from './expenses.js?v=53';
+import { validCoords } from './gmaps.js?v=53';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
@@ -64,6 +64,7 @@ function normalizeTripData(data) {
     : base.groups;
   const groupIds = new Set(groups.map((g) => g.id));
 
+  let hasHome = false;
   const places = Array.isArray(data.places)
     ? data.places
         .filter((p) => p && validCoords(+p.lat, +p.lng))
@@ -80,6 +81,8 @@ function normalizeTripData(data) {
             for (const u of p.votes) if (u && !BAD_KEYS.has(String(u))) ratings[String(u)] = 5;
           }
           const cat = String(p.category || 'sight');
+          const isHome = Boolean(p.isHome) && !hasHome;
+          if (isHome) hasHome = true;
           return {
             id: String(p.id || `p-${Date.now()}-${i}`),
             name: String(p.name || 'Untitled place'),
@@ -92,6 +95,7 @@ function normalizeTripData(data) {
             time: String(p.time || ''),
             sourceUrl: String(p.sourceUrl || ''),
             addedBy: String(p.addedBy || ''),
+            isHome,
             ratings,
           };
         })
@@ -314,6 +318,7 @@ export function tripToGeoJson(trip) {
         time: p.time || '',
         notes: p.notes || '',
         sourceUrl: p.sourceUrl || '',
+        ...(p.isHome ? { isHome: true } : {}),
       },
     })),
   };
@@ -339,6 +344,7 @@ export function parseImportedFile(rawText, addedBy = 'User') {
           time: String(props.time || ''),
           sourceUrl: String(props.sourceUrl || ''),
           addedBy: String(addedBy || 'User'),
+          isHome: Boolean(props.isHome),
           ratings: {},
         };
       });

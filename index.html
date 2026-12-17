@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=49" />
+    <link rel="stylesheet" href="./styles.css?v=53" />
   </head>
   <body>
     <div class="app-shell">
@@ -16,7 +16,7 @@
             <section id="add-panel" class="add-panel">
               <div class="smart-input-row">
                 <div class="input-wrap">
-                  <input id="smart-input" class="text-input input-with-clear" type="text" placeholder="Search or paste URL" aria-label="Search or paste URL" autocomplete="off" />
+                  <input id="smart-input" class="text-input input-with-clear" type="text" placeholder="Search or paste Google Maps link" aria-label="Search or paste Google Maps link" autocomplete="off" />
                   <button id="btn-clear-search" class="input-clear-btn hidden" type="button" title="Clear" aria-label="Clear search">✕</button>
                 </div>
                 <button id="btn-smart-add" class="accent-btn" type="button" title="Add">Add</button>
@@ -262,6 +262,7 @@
           </div>
           <div class="modal-footer">
             <button type="button" id="btn-delete-place" class="danger-btn hidden">Delete</button>
+            <button type="button" id="btn-toggle-home" class="ghost-btn hidden">🏠 Set home</button>
             <div class="spacer"></div>
             <button type="button" class="ghost-btn" data-close="place-modal">Cancel</button>
             <button type="submit" class="primary-btn">Save</button>
@@ -525,6 +526,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=49"></script>
+    <script type="module" src="./src/app.js?v=53"></script>
   </body>
 </html>

@@ -1,5 +1,5 @@
-import { CATEGORIES } from './sampleData.js?v=49';
-import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=49';
+import { CATEGORIES } from './sampleData.js?v=53';
+import { GMAPS_URL_RE, fetchWithTimeout, searchOsmPlaces, validCoords } from './gmaps.js?v=53';
 
 export const DEFAULT_SCOUT_SITES = 'Klook, GetYourGuide, Viator, Airbnb Experiences, Atlas Obscura, Time Out, Michelin Guide, Tabelog';
 
