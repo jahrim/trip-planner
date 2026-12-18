@@ -104,18 +104,15 @@ select.text-input { height: 36px; text-overflow: ellipsis; }
 }
 .filter-toggle-btn:hover, .filter-toggle-btn.active { background: var(--surface-subtle); color: var(--text); }
 .sort-anchor { position: relative; display: flex; flex-shrink: 0; }
-.sort-toggle-btn.active { border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }
-.sort-toggle-btn.active:hover { background: #e0e7ff; border-color: var(--accent); color: var(--accent-hover); }
+.sort-toggle-btn.active, .ai-trigger-btn, .ai-mini-btn { border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }
+.sort-toggle-btn.active:hover, .ai-trigger-btn:hover, .ai-mini-btn:hover { background: #e0e7ff; border-color: var(--accent); color: var(--accent-hover); }
 .sort-badge { font-size: 11.5px; font-weight: 700; line-height: 1; letter-spacing: -0.04em; }
 .settings-popover.sort-popover { width: 196px; z-index: 810; padding: 6px; gap: 2px; }
 .popover-item.sort-option { padding: 7px 9px; font-size: 12.5px; }
 .sort-option .popover-item-icon { width: 20px; text-align: center; font-size: 12.5px; font-weight: 700; }
 .sort-option.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .sort-option.active::after { content: '✓'; margin-left: auto; font-size: 12px; font-weight: 700; }
-.ai-trigger-btn { font-size: 14px; border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }
-.ai-trigger-btn:hover { background: #e0e7ff; border-color: var(--accent); color: var(--accent-hover); }
-.ai-mini-btn { border-color: #c7d2fe; background: var(--accent-soft); color: var(--accent); }
-.ai-mini-btn:hover { background: #e0e7ff; border-color: var(--accent); color: var(--accent-hover); }
+.ai-trigger-btn { font-size: 14px; }
 .filter-active-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 
 .smart-feedback { margin-top: 8px; padding: 8px 10px; border-radius: var(--radius-sm); font-size: 12.5px; line-height: 1.4; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }

@@ -1,7 +1,7 @@
-import { CATEGORIES, createEmptyTrip, GROUP_COLORS } from './sampleData.js?v=70';
-import { normalizeCurrency } from './expenses.js?v=70';
-import { validCoords } from './gmaps.js?v=70';
-import { createTripCipher, cryptoError, isEncryptedDoc } from './crypto.js?v=70';
+import { CATEGORIES, createEmptyTrip, GROUP_COLORS, pickNextGroupColor } from './sampleData.js?v=75';
+import { normalizeCurrency } from './expenses.js?v=75';
+import { validCoords } from './gmaps.js?v=75';
+import { createTripCipher, cryptoError, isEncryptedDoc } from './crypto.js?v=75';
 
 const LOCAL_TRIP_KEY = 'trip_planner_local_v1';
 const CONNECTION_KEY = 'trip_planner_connection_v1';
@@ -384,17 +384,32 @@ export function tripToGeoJson(trip) {
 export function parseImportedFile(rawText, addedBy = 'User') {
   const parsed = JSON.parse(rawText);
   if (parsed?.type === 'FeatureCollection' && Array.isArray(parsed.features)) {
+    const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const groupByKey = new Map();
+    const groups = [];
     const places = parsed.features
       .filter((f) => f?.geometry?.type === 'Point' && Array.isArray(f.geometry.coordinates) && validCoords(+f.geometry.coordinates[1], +f.geometry.coordinates[0]))
       .map((f, i) => {
         const [lng, lat] = f.geometry.coordinates.map(Number);
         const props = f.properties || {};
+        const groupName = typeof props.group === 'string' ? props.group.trim() : '';
+        let groupId = null;
+        if (groupName && groupName.toLowerCase() !== 'inbox') {
+          const key = groupName.toLowerCase();
+          let grp = groupByKey.get(key);
+          if (!grp) {
+            grp = { id: `imp-g-${stamp}-${groups.length}`, name: groupName.slice(0, 60), color: null };
+            groupByKey.set(key, grp);
+            groups.push(grp);
+          }
+          groupId = grp.id;
+        }
         return {
-          id: `imp-${Date.now()}-${i}`,
+          id: `imp-${stamp}-${i}`,
           name: String(props.name || props.Name || props.title || `Imported Place ${i + 1}`),
           lat,
           lng,
-          groupId: null,
+          groupId,
           order: i,
           category: VALID_CATEGORIES.has(String(props.category || '')) ? String(props.category) : 'sight',
           notes: String(props.notes || props.description || props.Description || ''),
@@ -406,8 +421,104 @@ export function parseImportedFile(rawText, addedBy = 'User') {
         };
       });
     if (!places.length) throw new Error('No valid Point features found in GeoJSON.');
-    return { kind: 'places', places };
+    return { kind: 'places', places, groups };
   }
   if (parsed && Array.isArray(parsed.places)) return { kind: 'trip', trip: normalizeTripData(parsed) };
   throw new Error('Unrecognized file format. Expected a Trip JSON backup or GeoJSON FeatureCollection.');
+}
+
+export function mergeImportedData(target, imported) {
+  const isTrip = imported?.kind === 'trip';
+  const src = isTrip ? imported.trip : imported;
+  const inGroups = Array.isArray(src?.groups) ? src.groups : [];
+  const inPlaces = Array.isArray(src?.places) ? src.places : [];
+  const inExpenses = isTrip && Array.isArray(src?.expenses) ? src.expenses : [];
+
+  target.groups = Array.isArray(target.groups) ? target.groups : [];
+  target.places = Array.isArray(target.places) ? target.places : [];
+  target.expenses = Array.isArray(target.expenses) ? target.expenses : [];
+
+  const wasEmpty = !target.places.length && !target.groups.length && !target.expenses.length;
+  const byId = new Map(target.groups.map((g) => [g.id, g]));
+  const byName = new Map(target.groups.map((g) => [String(g.name || '').trim().toLowerCase(), g]));
+  const groupIdMap = new Map();
+  let addedGroups = 0;
+
+  for (const g of inGroups) {
+    const cleanName = String(g.name || 'Group').trim().slice(0, 60) || 'Group';
+    const nameKey = cleanName.toLowerCase();
+    const existing = byId.get(g.id) || byName.get(nameKey);
+    if (existing) {
+      groupIdMap.set(g.id, existing.id);
+      continue;
+    }
+    const nextGroup = {
+      id: g.id,
+      name: cleanName,
+      color: /^#[0-9a-fA-F]{6}$/.test(g.color) ? g.color : pickNextGroupColor(target.groups),
+    };
+    target.groups.push(nextGroup);
+    byId.set(nextGroup.id, nextGroup);
+    if (!byName.has(nameKey)) byName.set(nameKey, nextGroup);
+    groupIdMap.set(g.id, nextGroup.id);
+    addedGroups++;
+  }
+
+  const existingPlaceIds = new Set(target.places.map((p) => p.id));
+  let hasHome = target.places.some((p) => p.isHome);
+  const nextOrderByGroup = new Map();
+  for (const p of target.places) {
+    const k = p.groupId || '__inbox__';
+    const ord = Number.isFinite(+p.order) ? +p.order : -1;
+    if (ord + 1 > (nextOrderByGroup.get(k) ?? 0)) nextOrderByGroup.set(k, ord + 1);
+  }
+
+  let addedPlaces = 0;
+  let skippedPlaces = 0;
+  const sortedPlaces = [...inPlaces].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  for (const p of sortedPlaces) {
+    if (existingPlaceIds.has(p.id)) {
+      skippedPlaces++;
+      continue;
+    }
+    const mappedGid = p.groupId ? (groupIdMap.get(p.groupId) ?? null) : null;
+    let isHome = Boolean(p.isHome);
+    if (isHome) {
+      if (hasHome) isHome = false;
+      else hasHome = true;
+    }
+    const k = mappedGid || '__inbox__';
+    const order = nextOrderByGroup.get(k) ?? 0;
+    nextOrderByGroup.set(k, order + 1);
+    target.places.push({
+      ...p,
+      groupId: mappedGid,
+      order,
+      isHome,
+      ratings: { ...(p.ratings || {}) },
+    });
+    existingPlaceIds.add(p.id);
+    addedPlaces++;
+  }
+
+  const existingExpenseIds = new Set(target.expenses.map((e) => e.id));
+  let addedExpenses = 0;
+  let skippedExpenses = 0;
+  for (const ex of inExpenses) {
+    if (existingExpenseIds.has(ex.id)) {
+      skippedExpenses++;
+      continue;
+    }
+    const placeId = ex.placeId && existingPlaceIds.has(ex.placeId) ? ex.placeId : null;
+    target.expenses.push({ ...ex, placeId });
+    existingExpenseIds.add(ex.id);
+    addedExpenses++;
+  }
+
+  if (wasEmpty && isTrip) {
+    if (typeof src.title === 'string' && src.title.trim()) target.title = src.title;
+    if (src.center) target.center = { ...src.center };
+  }
+
+  return { addedGroups, addedPlaces, skippedPlaces, addedExpenses, skippedExpenses };
 }

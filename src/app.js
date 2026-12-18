@@ -1,20 +1,20 @@
 import {
   parseGoogleMapsInput, buildGoogleMapsLink, buildGoogleMapsRouteLink, searchOsmPlaces, reverseGeocode, validCoords,
-} from './gmaps.js?v=70';
-import { isGroupForToday, getGroupDayDelta } from './dates.js?v=70';
-import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=70';
-import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=70';
-import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=70';
+} from './gmaps.js?v=75';
+import { isGroupForToday, getGroupDayDelta } from './dates.js?v=75';
+import { COMMON_CURRENCIES, formatMoney, getDefaultCurrency, normalizeCurrency, normPerson, summarizeExpenses } from './expenses.js?v=75';
+import { CATEGORIES, GROUP_COLORS, getCategory, getGroupColor, pickNextGroupColor, createEmptyTrip } from './sampleData.js?v=75';
+import { renderMarkdown, renderMarkdownInline, stripSecrets } from './markdown.js?v=75';
 import {
   LocalStorageAdapter, FirebaseAdapter, parseFirebaseConfigText, normalizeTripId, buildInviteUrl,
   readInviteFromHash, getSavedConnection, saveConnection, clearLocalTrip, getTripUserKey,
-  hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile,
-} from './storage.js?v=70';
+  hasSavedUserName, getSavedUserName, saveUserName, tripToGeoJson, parseImportedFile, mergeImportedData,
+} from './storage.js?v=75';
 import {
   DEFAULT_SCOUT_SITES, aiCacheKey, getSavedAiConfig, saveAiConfig, getSavedModelsCache, saveModelsCache,
   fetchAvailableModels, getTestTargets, sortModelsByStatus, testModels,
   suggestInboxClusters, suggestGroupOrder, suggestNearbyPlaces,
-} from './ai.js?v=70';
+} from './ai.js?v=75';
 
 const PANEL_SIZE_KEY = 'trip_planner_panel_size_v1';
 const MOBILE_BP = 820;
@@ -32,6 +32,18 @@ const clamp = (v, min, max) => Math.max(min, Math.min(max, Math.round(v)));
 const isMobile = () => window.innerWidth <= MOBILE_BP;
 const uid = (p = 'p') => `${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const mapById = (arr) => new Map(arr.map((x) => [x.id, x]));
+const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+const nextGroupName = (groups) => {
+  const used = new Set(groups.map((g) => g.name));
+  let n = groups.length + 1;
+  while (used.has(`Group ${n}`)) n++;
+  return `Group ${n}`;
+};
+const nextGroupOrder = (places, groupId, excludeId = null) => {
+  let max = -1;
+  for (const p of places) if (p.id !== excludeId && (p.groupId || null) === (groupId || null) && Number.isFinite(+p.order) && +p.order > max) max = +p.order;
+  return max + 1;
+};
 const clearAiCandidates = () => { state.aiCandidates = []; state.aiLatestBatchId = null; };
 const setErr = (node, msg = '') => { node.textContent = msg; node.classList.toggle('hidden', !msg); };
 const isExpiredLinkErr = (err) => err?.code === 'ENC_REQUIRED' || err?.code === 'ENC_WRONG_KEY' || err?.code === 'DOC_DELETED';
@@ -89,10 +101,13 @@ let map = null, mapStyleReady = false, searchTimer = null, toastTimer = null, fo
 let searchSeq = 0, placeModalToken = 0, aiReqSeq = 0, pendingCommits = 0, anchorGeocodeSeq = 0, connectSeq = 0;
 let lastSearchResults = [], activePersonInput = null, userModalOnboarding = false, aiPromptContext = null, aiModelsCache = null;
 let latestRemoteTrip = null, aiPromptAbort = null, aiConnectAbort = null, aiTestAbort = null;
-let aiAnchorMarker = null, aiPromptPrevCollapsed = null, activePopup = null, pinSpriteCanvas = null, pinGlyphCanvas = null, lastSelectedBulkId = null;
-let lastSyncedW = 0, lastSyncedH = 0, lastSyncedDpr = 0, mapResizeRaf = null;
+let aiAnchorMarker = null, aiPromptPrevCollapsed = null, activePopup = null, activePopupHtml = '', activePopupLngLat = null;
+let pinSpriteCanvas = null, pinGlyphCanvas = null, lastSelectedBulkId = null;
+let lastSyncedW = 0, lastSyncedH = 0, lastSyncedDpr = 0, mapResizeRaf = null, pinPruneQueued = false;
 const pinById = new Map();
 const runtimeModelErrors = new Map();
+const cachedPinImages = new Set();
+let activePinImages = new Set();
 
 function showToast(msg, ms = 2800) {
   el.toast.textContent = msg;
@@ -165,8 +180,8 @@ function resetTripViewState() {
   clearAiCandidates();
   state.selectedPlaceId = state.openPopupPlaceId = null;
   state.selectMode = false;
-  state.selectedPlaceIds.clear();
-  lastSelectedBulkId = null;
+  clearBulkSelection();
+  setSortMenuOpen(false);
   setDropPinMode(false);
   setAiExploreMode(false);
   closeOtherPopups();
@@ -284,11 +299,10 @@ async function loadEnglishMapStyle() {
   return OSM_FALLBACK_STYLE;
 }
 
-function syncMapSize({ force = false } = {}) {
+function syncMapSize() {
   if (!map || !el.mapCanvas) return;
   const w = el.mapCanvas.clientWidth, h = el.mapCanvas.clientHeight, dpr = window.devicePixelRatio || 1;
-  if (!w || !h) return;
-  if (!force && w === lastSyncedW && h === lastSyncedH && dpr === lastSyncedDpr) return;
+  if (!w || !h || (w === lastSyncedW && h === lastSyncedH && dpr === lastSyncedDpr)) return;
   lastSyncedW = w;
   lastSyncedH = h;
   lastSyncedDpr = dpr;
@@ -303,13 +317,22 @@ function scheduleMapSizeSync() {
   });
 }
 
+function watchDevicePixelRatio() {
+  if (typeof window.matchMedia !== 'function') return;
+  const dpr = window.devicePixelRatio || 1;
+  const mql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+  const onChange = () => { scheduleMapSizeSync(); watchDevicePixelRatio(); };
+  if (mql.addEventListener) mql.addEventListener('change', onChange, { once: true });
+}
+
 function resetMapPadding() {
-  if (!map) return;
+  if (!map || map.isMoving()) return;
   const p = map.getPadding();
   if (!p.top && !p.bottom && !p.left && !p.right) return;
   const c = map.getCanvas();
   if (!c?.clientWidth || !c?.clientHeight) return;
   const center = map.unproject([c.clientWidth / 2, c.clientHeight / 2]);
+  if (!center || Math.abs(center.lat) > 84) return;
   map.jumpTo({ center, padding: { top: 0, right: 0, bottom: 0, left: 0 } });
 }
 
@@ -336,9 +359,17 @@ async function initMap() {
   lastSyncedH = el.mapCanvas.clientHeight;
   lastSyncedDpr = window.devicePixelRatio || 1;
   if (typeof ResizeObserver === 'function') new ResizeObserver(scheduleMapSizeSync).observe(el.mapCanvas);
+  watchDevicePixelRatio();
   scheduleMapSizeSync();
 
-  map.on('style.load', () => { mapStyleReady = true; renderMap(); renderAiPreviewRoutes(); renderAiExploreOverlay(); });
+  map.on('style.load', () => {
+    mapStyleReady = true;
+    cachedPinImages.clear();
+    pinPruneQueued = false;
+    renderMap();
+    renderAiPreviewRoutes();
+    renderAiExploreOverlay();
+  });
   map.on('moveend', () => { if (!map.isMoving()) resetMapPadding(); });
 
   map.on('mouseenter', 'trip-pins-layer', () => {
@@ -349,7 +380,12 @@ async function initMap() {
   });
   map.on('click', 'trip-pins-layer', (e) => {
     if (e.originalEvent?.target?.closest('.maplibregl-popup, .maplibregl-ctrl, .ai-anchor-pin')) return;
-    const id = e.features?.[0]?.properties?.id;
+    let topFeat = null, topZ = -Infinity;
+    for (const f of e.features || []) {
+      const z = Number(f.properties?.z ?? 0);
+      if (z >= topZ) { topZ = z; topFeat = f; }
+    }
+    const id = topFeat?.properties?.id;
     const entry = id && pinById.get(id);
     if (!entry) return;
     clearTimeout(focusTimer);
@@ -397,7 +433,7 @@ function updateCandidatesBanner() {
   const newCount = state.aiLatestBatchId ? state.aiCandidates.filter((c) => c.batchId === state.aiLatestBatchId).length : 0;
   el.aiCandidatesText.textContent = newCount > 0 && newCount < n
     ? `✨ ${n} suggestions (${newCount} new) — click pins to review`
-    : `✨ ${n} suggestion${n === 1 ? '' : 's'} — click pins to review`;
+    : `✨ ${plural(n, 'suggestion')} — click pins to review`;
 }
 
 function setMapMode(kind, on) {
@@ -480,7 +516,7 @@ function getRatingStats(place) {
   const myRaw = Object.hasOwn(ratings, state.userName) ? +ratings[state.userName] : NaN;
   const myScore = Number.isFinite(myRaw) && myRaw >= 0 && myRaw <= 5 ? myRaw : null;
   const tooltip = count
-    ? `${formatted}/5 (${count} ${count === 1 ? 'vote' : 'votes'}): ${entries.map(([u, s]) => `${u} ${s}★`).join(', ')}`
+    ? `${formatted}/5 (${plural(count, 'vote')}): ${entries.map(([u, s]) => `${u} ${s}★`).join(', ')}`
     : 'Not rated yet';
   return { count, avg, formatted, myScore, tooltip };
 }
@@ -507,7 +543,7 @@ function tracePill(ctx, x, y, w, h) {
   ctx.closePath();
 }
 
-function drawCenteredGlyph(ctx, text, cx, cy, font, color = '#ffffff') {
+function drawCenteredGlyph(ctx, text, cx, cy, font, color = '#ffffff', maxSize = 0) {
   const str = String(text ?? '');
   if (!str) return;
   const size = 64;
@@ -541,9 +577,15 @@ function drawCenteredGlyph(ctx, text, cx, cy, font, color = '#ffffff') {
   }
   if (maxX < 0) return;
   const gw = maxX - minX + 1, gh = maxY - minY + 1;
-  const dx = Math.round(cx * PIN_SPRITE_SCALE - gw / 2) / PIN_SPRITE_SCALE;
-  const dy = Math.round(cy * PIN_SPRITE_SCALE - gh / 2) / PIN_SPRITE_SCALE;
-  ctx.drawImage(pinGlyphCanvas, minX, minY, gw, gh, dx, dy, gw / PIN_SPRITE_SCALE, gh / PIN_SPRITE_SCALE);
+  let dw = gw / PIN_SPRITE_SCALE, dh = gh / PIN_SPRITE_SCALE;
+  if (maxSize > 0 && Math.max(dw, dh) > maxSize) {
+    const s = maxSize / Math.max(dw, dh);
+    dw *= s;
+    dh *= s;
+  }
+  const dx = Math.round((cx - dw / 2) * PIN_SPRITE_SCALE) / PIN_SPRITE_SCALE;
+  const dy = Math.round((cy - dh / 2) * PIN_SPRITE_SCALE) / PIN_SPRITE_SCALE;
+  ctx.drawImage(pinGlyphCanvas, minX, minY, gw, gh, dx, dy, dw, dh);
 }
 
 function ensurePinImage({ color, icon, badge = '', variant = 'normal', dashed = false, badgeBg = '#0f172a', badgeBorder = '#ffffff' }) {
@@ -594,7 +636,7 @@ function ensurePinImage({ color, icon, badge = '', variant = 'normal', dashed = 
   ctx.stroke();
   ctx.setLineDash([]);
 
-  drawCenteredGlyph(ctx, icon, cx, cy, '14px -apple-system, BlinkMacSystemFont, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif', '#ffffff');
+  drawCenteredGlyph(ctx, icon, cx, cy, '14px -apple-system, BlinkMacSystemFont, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif', '#ffffff', 15);
 
   if (badge !== '' && badge != null) {
     const label = String(badge);
@@ -621,6 +663,7 @@ function ensurePinImage({ color, icon, badge = '', variant = 'normal', dashed = 
 
   ctx.restore();
   map.addImage(key, ctx.getImageData(0, 0, px, px), { pixelRatio: PIN_SPRITE_SCALE });
+  cachedPinImages.add(key);
   return key;
 }
 
@@ -628,6 +671,8 @@ function closeOtherPopups(keepId = null) {
   if (activePopup && (!keepId || state.openPopupPlaceId !== keepId)) {
     const p = activePopup;
     activePopup = null;
+    activePopupHtml = '';
+    activePopupLngLat = null;
     state.openPopupPlaceId = null;
     p.remove();
   }
@@ -637,7 +682,14 @@ function openPinPopup(id) {
   const entry = id && pinById.get(id);
   if (!entry || !map) return;
   if (activePopup && state.openPopupPlaceId === id) {
-    activePopup.setLngLat(entry.lngLat).setHTML(entry.popupHtml);
+    if (!activePopupLngLat || activePopupLngLat[0] !== entry.lngLat[0] || activePopupLngLat[1] !== entry.lngLat[1]) {
+      activePopup.setLngLat(entry.lngLat);
+      activePopupLngLat = entry.lngLat;
+    }
+    if (activePopupHtml !== entry.popupHtml) {
+      activePopup.setHTML(entry.popupHtml);
+      activePopupHtml = entry.popupHtml;
+    }
     return;
   }
   closeOtherPopups();
@@ -646,9 +698,11 @@ function openPinPopup(id) {
     maxWidth: '270px', focusAfterOpen: false, closeOnClick: false,
   }).setLngLat(entry.lngLat).setHTML(entry.popupHtml).addTo(map);
   activePopup = popup;
+  activePopupHtml = entry.popupHtml;
+  activePopupLngLat = entry.lngLat;
   state.openPopupPlaceId = id;
   popup.on('close', () => {
-    if (activePopup === popup) activePopup = null;
+    if (activePopup === popup) { activePopup = null; activePopupHtml = ''; activePopupLngLat = null; }
     if (state.openPopupPlaceId === id) state.openPopupPlaceId = null;
   });
 }
@@ -805,6 +859,7 @@ function renderMap() {
   const reopenId = state.openPopupPlaceId;
   pinById.clear();
   const pinFeatures = [];
+  const usedImages = new Set();
 
   const clusterPreview = new Map(), focusedGroups = new Set();
   for (const c of state.aiClusterReview || []) {
@@ -881,6 +936,7 @@ function renderMap() {
         badgeBg: isToday ? '#d97706' : '#0f172a',
         badgeBorder: isToday ? '#fffbeb' : '#ffffff',
       });
+      usedImages.add(img);
       pinFeatures.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: lngLat },
@@ -927,6 +983,7 @@ function renderMap() {
         dashed: true,
         badgeBg: isOlder ? '#64748b' : '#4f46e5',
       });
+      usedImages.add(img);
       pinFeatures.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: lngLat },
@@ -955,6 +1012,20 @@ function renderMap() {
   updateCandidatesBanner();
   renderAiPreviewRoutes();
   renderAiExploreOverlay();
+  activePinImages = usedImages;
+  if (mapStyleReady && cachedPinImages.size > 80 && !pinPruneQueued) {
+    pinPruneQueued = true;
+    map.once('idle', () => {
+      pinPruneQueued = false;
+      if (!map || !mapStyleReady) return;
+      for (const k of [...cachedPinImages]) {
+        if (!activePinImages.has(k)) {
+          if (map.hasImage(k)) map.removeImage(k);
+          cachedPinImages.delete(k);
+        }
+      }
+    });
+  }
   if (reopenId && pinById.has(reopenId)) openPinPopup(reopenId);
   else closeOtherPopups();
 }
@@ -1097,11 +1168,15 @@ function pickDefaultBulkTarget() {
   return otherGroup ? otherGroup.id : (state.activeGroupFilter === 'unassigned' ? '__new__' : '');
 }
 
-function setSelectMode(on) {
-  state.selectMode = Boolean(on);
+function clearBulkSelection(retarget = false) {
   state.selectedPlaceIds.clear();
   lastSelectedBulkId = null;
-  if (state.selectMode) state.bulkTargetGroupId = pickDefaultBulkTarget();
+  if (retarget) state.bulkTargetGroupId = pickDefaultBulkTarget();
+}
+
+function setSelectMode(on) {
+  state.selectMode = Boolean(on);
+  clearBulkSelection(state.selectMode);
   syncPlanViewPanels();
   renderPlacesList();
   if (state.selectMode) el.bulkMovePills.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1160,7 +1235,7 @@ function renderPlacesList() {
   const { stopNumberById, todayGroupIds } = getGroupMeta();
   const headerBar = selecting
     ? ''
-    : `<div class="places-list-bar"><span class="places-list-count">${visible.length} place${visible.length === 1 ? '' : 's'}</span><button class="mini-btn bulk-start-btn" type="button" title="Select places to move or delete">☑ Select</button></div>`;
+    : `<div class="places-list-bar"><span class="places-list-count">${plural(visible.length, 'place')}</span><button class="mini-btn bulk-start-btn" type="button" title="Select places to move or delete">☑ Select</button></div>`;
 
   el.placesList.innerHTML = headerBar + visible.map((p) => {
     const color = getGroupColor(state.trip.groups, p.groupId);
@@ -1348,7 +1423,7 @@ function renderAiReview() {
     const n = state.aiClusterReview.length;
     el.aiReviewPanel.innerHTML = `
       <div class="ai-review-head">
-        <span class="ai-review-title">✨ ${n} proposed group${n === 1 ? '' : 's'}</span>
+        <span class="ai-review-title">✨ ${plural(n, 'proposed group')}</span>
         <div class="ai-review-actions">
           <button type="button" class="mini-btn accept-btn" data-ai-action="accept-all-clusters">✓ Accept all</button>
           <button type="button" class="mini-btn" data-ai-action="discard-review">Discard</button>
@@ -1474,10 +1549,10 @@ function settlePairExpenses(a, b, currencies, summary = '') {
   });
   if (!matches.length) return;
   const n = matches.length;
-  if (!window.confirm(`Settle "${a} owes ${b}${summary ? ` (${summary})` : ''}"?\nThis will mark ${n} individual expense${n === 1 ? '' : 's'} as paid.`)) return;
+  if (!window.confirm(`Settle "${a} owes ${b}${summary ? ` (${summary})` : ''}"?\nThis will mark ${plural(n, 'individual expense')} as paid.`)) return;
   const ids = new Set(matches.map((e) => e.id));
   commitTrip((t) => { for (const e of t.expenses || []) if (ids.has(e.id)) e.settled = true; });
-  showToast(`Settled ${n} expense${n === 1 ? '' : 's'}`);
+  showToast(`Settled ${plural(n, 'expense')}`);
 }
 
 function getKnownPeople() {
@@ -1992,7 +2067,7 @@ function commitClusters(clusters, toastMsg) {
     for (const c of prepared) {
       let gid = c.targetGroupId && t.groups.some((g) => g.id === c.targetGroupId) ? c.targetGroupId : null;
       if (!gid) { gid = c.newGroupId; t.groups.push({ id: gid, name: c.name.trim() || 'New Group', color: c.color }); }
-      let nextOrder = t.places.filter((p) => p.groupId === gid).length;
+      let nextOrder = nextGroupOrder(t.places, gid);
       for (const pid of c.placeIds) {
         const p = t.places.find((x) => x.id === pid && !x.groupId);
         if (p) { p.groupId = gid; p.order = nextOrder++; }
@@ -2024,7 +2099,7 @@ function acceptAllClusters() {
   const clusters = state.aiClusterReview;
   if (!clusters?.length) return;
   clearAiReview();
-  commitClusters(clusters, `Applied ${clusters.length} group${clusters.length === 1 ? '' : 's'}`);
+  commitClusters(clusters, `Applied ${plural(clusters.length, 'group')}`);
 }
 
 function acceptOrderReview() {
@@ -2057,7 +2132,7 @@ function acceptCandidate(candId) {
     t.places.push({
       id: savedId, name: cand.name, lat: cand.lat, lng: cand.lng, groupId: targetGid,
       category: cand.category || 'sight', time: '', sourceUrl: cand.sourceUrl || '', notes: cand.notes || '',
-      order: t.places.filter((p) => p.groupId === targetGid).length, addedBy: state.userName, isHome: false, ratings: {},
+      order: nextGroupOrder(t.places, targetGid), addedBy: state.userName, isHome: false, ratings: {},
     });
   });
   ensurePlaceVisible(state.trip.places.find((p) => p.id === savedId));
@@ -2237,11 +2312,7 @@ function wireEvents() {
     if (document.activeElement === el.groupNameInput) el.groupNameInput.blur();
     if (state.aiOrderReview && state.aiOrderReview.groupId !== next) state.aiOrderReview = null;
     state.activeGroupFilter = next;
-    if (changed && state.selectMode) {
-      state.selectedPlaceIds.clear();
-      lastSelectedBulkId = null;
-      state.bulkTargetGroupId = pickDefaultBulkTarget();
-    }
+    if (changed && state.selectMode) clearBulkSelection(true);
     renderAll();
     if (changed && state.selectMode) el.bulkMovePills.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     fitMapToVisible();
@@ -2300,10 +2371,7 @@ function wireEvents() {
     let targetVal = state.bulkTargetGroupId;
     let newGroup = null;
     if (targetVal === '__new__') {
-      const used = new Set(state.trip.groups.map((g) => g.name));
-      let n = state.trip.groups.length + 1;
-      while (used.has(`Group ${n}`)) n++;
-      const name = (window.prompt('New group name:', `Group ${n}`) || '').trim();
+      const name = (window.prompt('New group name:', nextGroupName(state.trip.groups)) || '').trim();
       if (!name) return;
       newGroup = { id: uid('group'), name: name.slice(0, 60), color: pickNextGroupColor(state.trip.groups) };
       targetVal = newGroup.id;
@@ -2315,19 +2383,19 @@ function wireEvents() {
     setSelectMode(false);
     commitTrip((t) => {
       if (newGroup) t.groups.push(newGroup);
-      let nextOrder = t.places.filter((p) => (p.groupId || null) === targetGid).length;
+      let nextOrder = nextGroupOrder(t.places, targetGid);
       const byId = mapById(t.places);
       for (const id of moveIds) {
         const p = byId.get(id);
         if (p && (p.groupId || null) !== targetGid) { p.groupId = targetGid; p.order = nextOrder++; }
       }
     });
-    showToast(`Moved ${moveIds.length} place${moveIds.length === 1 ? '' : 's'} to ${targetLabel}`);
+    showToast(`Moved ${plural(moveIds.length, 'place')} to ${targetLabel}`);
   });
   on(el.btnBulkDelete, 'click', () => {
     const selected = getVisibleSelectedPlaces();
     if (!selected.length) return;
-    if (!window.confirm(`Delete ${selected.length} selected place${selected.length === 1 ? '' : 's'}?`)) return;
+    if (!window.confirm(`Delete ${plural(selected.length, 'selected place')}?`)) return;
     const delSet = new Set(selected.map((p) => p.id));
     setSelectMode(false);
     clearTimeout(focusTimer);
@@ -2335,7 +2403,7 @@ function wireEvents() {
       t.places = t.places.filter((p) => !delSet.has(p.id));
       (t.expenses || []).forEach((x) => { if (x.placeId && delSet.has(x.placeId)) x.placeId = null; });
     });
-    showToast(`Deleted ${delSet.size} place${delSet.size === 1 ? '' : 's'}`);
+    showToast(`Deleted ${plural(delSet.size, 'place')}`);
   });
 
   on(el.placesList, 'dragstart', (e) => {
@@ -2385,7 +2453,7 @@ function wireEvents() {
     }
     const pill = e.target.closest('.expense-place-pill');
     if (pill) {
-      if (state.activeGroupFilter !== 'all' || state.activeCategoryFilter !== 'all' || state.searchFilter) { resetFilters(); renderAll(); }
+      ensurePlaceVisible(state.trip.places.find((p) => p.id === pill.dataset.placeId));
       if (isMobile()) setSidebarCollapsed(true);
       return focusPlaceOnMap(pill.dataset.placeId);
     }
@@ -2469,6 +2537,7 @@ function wireEvents() {
     }
   });
   on(el.smartInput, 'input', () => {
+    setSortMenuOpen(false);
     showSmartFeedback('');
     const val = el.smartInput.value.trim();
     el.btnClearSearch.classList.toggle('hidden', !el.smartInput.value);
@@ -2484,15 +2553,12 @@ function wireEvents() {
 
   // Groups
   on(el.btnAddGroup, 'click', () => {
-    const used = new Set(state.trip.groups.map((g) => g.name));
-    let n = state.trip.groups.length + 1;
-    while (used.has(`Group ${n}`)) n++;
-    const id = uid('group');
+    const id = uid('group'), name = nextGroupName(state.trip.groups);
     state.activeGroupFilter = id;
-    if (state.selectMode) { state.selectedPlaceIds.clear(); lastSelectedBulkId = null; }
-    commitTrip((t) => t.groups.push({ id, name: `Group ${n}`, color: pickNextGroupColor(t.groups) }));
+    if (state.selectMode) clearBulkSelection();
+    commitTrip((t) => t.groups.push({ id, name, color: pickNextGroupColor(t.groups) }));
     if (state.selectMode) { state.bulkTargetGroupId = pickDefaultBulkTarget(); renderBulkBar(); }
-    showToast(`Added Group ${n}`);
+    showToast(`Added ${name}`);
   });
   on(el.groupHeaderDot, 'click', () => {
     const gid = state.activeGroupFilter;
@@ -2517,7 +2583,7 @@ function wireEvents() {
     const gid = state.activeGroupFilter, group = state.trip.groups.find((g) => g.id === gid);
     if (!group || !window.confirm(`Remove "${group.name}"? Its places will be moved to Inbox.`)) return;
     state.activeGroupFilter = 'all';
-    if (state.selectMode) { state.selectedPlaceIds.clear(); lastSelectedBulkId = null; }
+    if (state.selectMode) clearBulkSelection();
     commitTrip((t) => { t.groups = t.groups.filter((g) => g.id !== gid); t.places.forEach((p) => { if (p.groupId === gid) p.groupId = null; }); });
     if (state.selectMode) { state.bulkTargetGroupId = pickDefaultBulkTarget(); renderBulkBar(); }
     showToast(`Removed ${group.name}`);
@@ -2653,7 +2719,7 @@ function wireEvents() {
     if (!targets.length) return;
     const confirmMsg = singleOnly
       ? `${isRetest ? 'Re-test' : 'Test'} "${targets[0]}" with a 1-output-token ping? This may incur costs. Results are saved locally.`
-      : `${isRetest ? 'Re-test' : 'Test'} ${targets.length} viable model${targets.length === 1 ? '' : 's'} with a 1-output-token ping each? This may incur costs. Results are saved locally.`;
+      : `${isRetest ? 'Re-test' : 'Test'} ${plural(targets.length, 'viable model')} with a 1-output-token ping each? This may incur costs. Results are saved locally.`;
     if (!window.confirm(confirmMsg)) return;
 
     aiTestAbort?.abort();
@@ -2684,7 +2750,7 @@ function wireEvents() {
         if (!ctrl.signal.aborted && res.testedCount) {
           showToast(res.singleOnly
             ? (res.statuses[cur]?.ok ? `${cur} works` : `${cur} failed`)
-            : `Tested ${res.testedCount} model${res.testedCount === 1 ? '' : 's'}: ${res.workingCount} working`);
+            : `Tested ${plural(res.testedCount, 'model')}: ${res.workingCount} working`);
         }
       }
     } finally {
@@ -2797,7 +2863,7 @@ function wireEvents() {
         renderAll();
         const placeById = mapById(state.trip.places);
         fitMapToPoints(colored.flatMap((c) => c.placeIds.map((id) => placeById.get(id)).filter(Boolean)));
-        showToast(`Proposed ${colored.length} group${colored.length === 1 ? '' : 's'}`);
+        showToast(`Proposed ${plural(colored.length, 'group')}`);
       } else if (ctx.mode === 'order') {
         const group = state.trip.groups.find((g) => g.id === ctx.groupId), groupPlaces = group ? getPlacesForGroup(group.id) : [];
         const proposal = await suggestGroupOrder(state.aiConfig, { group, groupPlaces, userHint: hint, constraints, signal: ctrl.signal });
@@ -2827,7 +2893,7 @@ function wireEvents() {
         const pts = [{ lat: ctx.lat, lng: ctx.lng }, ...tagged];
         if (collapseAfter) radiusFitTimer = setTimeout(() => fitMapToPoints(pts), 280);
         else fitMapToPoints(pts);
-        showToast(`Added ${tagged.length} new suggestion${tagged.length === 1 ? '' : 's'} — click pins to review`);
+        showToast(`Added ${plural(tagged.length, 'new suggestion')} — click pins to review`);
       }
     } catch (err) {
       if (seq !== aiReqSeq || err?.name === 'AbortError' || ctrl.signal.aborted) return;
@@ -2894,9 +2960,9 @@ function wireEvents() {
       if (existing) {
         const moved = existing.groupId !== fields.groupId;
         Object.assign(existing, fields);
-        if (moved) existing.order = t.places.filter((p) => p.groupId === fields.groupId && p.id !== id).length;
+        if (moved) existing.order = nextGroupOrder(t.places, fields.groupId, id);
       } else {
-        t.places.push({ id: savedId, ...fields, order: t.places.filter((p) => p.groupId === fields.groupId).length, addedBy: state.userName, isHome: false, ratings: {} });
+        t.places.push({ id: savedId, ...fields, order: nextGroupOrder(t.places, fields.groupId), addedBy: state.userName, isHome: false, ratings: {} });
       }
     });
     closeModal(el.placeModal);
@@ -3053,32 +3119,18 @@ function wireEvents() {
     if (!file) return;
     try {
       const imported = parseImportedFile(await file.text(), state.userName);
-      if (imported.kind === 'trip') {
-        const hasData = state.trip.places.length || state.trip.expenses.length || state.trip.groups.length;
-        if (hasData) {
-          const msg = state.connection?.tripId
-            ? `Replace the connected trip "${state.connection.tripId}" with this JSON backup? This overwrites places, groups, and expenses in the database for everyone.`
-            : 'Replace your current local trip with this JSON backup?';
-          if (!window.confirm(msg)) return;
-        }
-        resetTripViewState();
-        const saved = await commitTrip((t) => Object.assign(t, imported.trip));
-        fitMapToVisible();
-        closeModal(el.backupModal);
-        if (saved) showToast('Imported trip');
-      } else {
-        const saved = await commitTrip((t) => {
-          const base = t.places.filter((p) => !p.groupId).length;
-          let hasHome = t.places.some((p) => p.isHome);
-          imported.places.forEach((p, i) => {
-            p.order = base + i;
-            if (p.isHome) { if (hasHome) p.isHome = false; else hasHome = true; }
-          });
-          t.places.push(...imported.places);
-        });
-        fitMapToVisible();
-        closeModal(el.backupModal);
-        if (saved) showToast(`Imported ${imported.places.length} places from GeoJSON`);
+      let summary = null;
+      const saved = await commitTrip((t) => { summary = mergeImportedData(t, imported); });
+      fitMapToVisible();
+      closeModal(el.backupModal);
+      if (saved && summary) {
+        const parts = [];
+        if (summary.addedPlaces) parts.push(plural(summary.addedPlaces, 'place'));
+        if (summary.addedGroups) parts.push(plural(summary.addedGroups, 'group'));
+        if (summary.addedExpenses) parts.push(plural(summary.addedExpenses, 'expense'));
+        const skipped = summary.skippedPlaces + summary.skippedExpenses;
+        if (parts.length) showToast(`Imported ${parts.join(', ')}${skipped ? ` (${skipped} already existed)` : ''}`);
+        else showToast('Nothing new to import (all items already exist)');
       }
     } catch (err) {
       showToast(err?.message || 'Could not import file');

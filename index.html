@@ -6,7 +6,7 @@
     <title>Trip Planner</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%234f46e5' d='M16 2a10 10 0 0 0-10 10c0 7.5 10 18 10 18s10-10.5 10-18A10 10 0 0 0 16 2zm0 13.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="./styles.css?v=73" />
+    <link rel="stylesheet" href="./styles.css?v=75" />
   </head>
   <body>
     <div class="app-shell">
@@ -433,7 +433,7 @@ service cloud.firestore {
           <div class="backup-grid">
             <button id="btn-export-json" class="ghost-btn" type="button">⬇ JSON</button>
             <button id="btn-export-geojson" class="ghost-btn" type="button">⬇ GeoJSON</button>
-            <label class="ghost-btn file-btn">⬆ Import<input id="input-import-file" type="file" accept=".json,.geojson,application/json" hidden /></label>
+            <label class="ghost-btn file-btn" title="Add places, groups, and expenses from a JSON or GeoJSON file">⬆ Import<input id="input-import-file" type="file" accept=".json,.geojson,application/json" hidden /></label>
             <button id="btn-clear-trip" class="danger-btn-outline" type="button" title="Clear locally saved trip in this browser">🗑 Clear local</button>
           </div>
         </div>
@@ -566,6 +566,6 @@ service cloud.firestore {
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-    <script type="module" src="./src/app.js?v=73"></script>
+    <script type="module" src="./src/app.js?v=75"></script>
   </body>
 </html>
